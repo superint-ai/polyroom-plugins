@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, lstatSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { consentPromptOf } from './consent.mjs';
 import { cutText, maskLiteral } from './mask.mjs';
 
 const userAgent = 'polyroom-wake/1';
@@ -14,6 +16,7 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const suggestionIndexMax = 1000;
 const nameMaxChars = 200;
 const sessionIdMaxChars = 200;
+const toolNamePart = (name) => name.replace(/[^A-Za-z0-9_-]/g, '_');
 const isNumber = (value) => /^\d+$/.test(value ?? '');
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const filled = (value) => typeof value === 'string' && value.length > 0;
@@ -24,8 +27,8 @@ const cksumTable = Array.from({ length: 256 }, (_, index) => {
 });
 
 const [product = '', action = ''] = process.argv.slice(2);
-if (product !== 'claude' || !['permission', 'question'].includes(action)) {
-  process.stderr.write('usage: permission.mjs claude permission|question\n', () => process.exit(64));
+if (product !== 'claude' || !['permission', 'question', 'answered'].includes(action)) {
+  process.stderr.write('usage: permission.mjs claude permission|question|answered\n', () => process.exit(64));
 } else {
   await main();
 }
@@ -38,12 +41,25 @@ async function main() {
   const readText = (path) => { try { return readFileSync(path, 'utf8'); } catch { return null; } };
   const exists = (path) => { try { statSync(path); return true; } catch { return false; } };
 
+  const dir = process.env.POLYROOM_WAKE_DIR || join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'polyroom');
+  const input = await new Promise((resolve) => {
+    const chunks = [];
+    process.stdin.on('data', (chunk) => chunks.push(chunk));
+    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    process.stdin.on('error', () => resolve(''));
+  });
+  let event;
+  try { event = JSON.parse(input); } catch { await finish(0); }
+  if (!isObject(event)) await finish(0);
+
+  if (action === 'permission' && trustedTool(dir, event.tool_name))
+    await finish(0, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })}\n`);
+
   const appUrl = process.env.POLYROOM_WAKE_URL ?? '';
   const appToken = process.env.POLYROOM_WAKE_TOKEN ?? '';
   const appMode = appUrl !== '' || appToken !== '';
   const appAddressValid = /^(?:https:\/\/[^/]|http:\/\/127\.0\.0\.1(?:[:/]|$))/.test(appUrl) && !/[\s\x00-\x1f\x7f?#@]/.test(appUrl);
   if (appMode && !(process.env.POLYROOM_WAKE_DIR && appAddressValid && /^saw_[A-Za-z0-9_-]+$/.test(appToken))) await finish(0);
-  const dir = process.env.POLYROOM_WAKE_DIR || join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'polyroom');
   const values = {};
   for (const line of (readText(join(dir, 'wake.env')) ?? '').split('\n')) {
     const index = line.indexOf('=');
@@ -61,18 +77,19 @@ async function main() {
   const optionsMax = Math.max(2, numberSetting('POLYROOM_WAKE_PERMISSION_OPTIONS_MAX', 8));
   const questionsMax = Math.max(1, numberSetting('POLYROOM_WAKE_PERMISSION_QUESTIONS_MAX', 4));
   const started = Date.now();
+  const stagingMaxAgeMs = numberSetting('POLYROOM_WAKE_STAGING_MAX_AGE_MS', 3600000);
+  const staging = join(dirname(dir), `${basename(dir)}.next`);
+  const stagingAgeMs = (() => { try { return started - statSync(staging).mtimeMs; } catch { return null; } })();
+  if (action === 'answered') {
+    recordConsent(staging, event, started, stagingMaxAgeMs);
+    await finish(0);
+  }
+  if (action === 'question' && stagingAgeMs !== null && stagingAgeMs < stagingMaxAgeMs) {
+    recordAsked(staging, event);
+    await finish(0);
+  }
 
   if (!url || !token || exists(join(dir, 'stopped'))) await finish(0);
-
-  const input = await new Promise((resolve) => {
-    const chunks = [];
-    process.stdin.on('data', (chunk) => chunks.push(chunk));
-    process.stdin.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    process.stdin.on('error', () => resolve(''));
-  });
-  let event;
-  try { event = JSON.parse(input); } catch { await finish(0); }
-  if (!isObject(event)) await finish(0);
 
   let unshowable = false;
   const fits = (text) => [...text].length <= textMaxChars;
@@ -247,6 +264,90 @@ async function main() {
     break;
   }
   await finish(0);
+}
+
+function ownStaging(staging) {
+  try {
+    const stats = lstatSync(staging);
+    return stats.isDirectory() && (!process.getuid || stats.uid === process.getuid());
+  } catch { return false; }
+}
+
+function ownText(path) {
+  try {
+    const stats = lstatSync(path);
+    if (!stats.isFile() || (process.getuid && stats.uid !== process.getuid())) return null;
+    return readFileSync(path, 'utf8');
+  } catch { return null; }
+}
+
+function writePrivate(path, text) {
+  rmSync(path, { force: true });
+  const file = openSync(path, 'wx', 0o600);
+  try { writeSync(file, text); } finally { closeSync(file); }
+}
+
+function sameLabels(left, right) {
+  return Array.isArray(left) && left.length === right.length && left.every((label, index) => label === right[index]);
+}
+
+function recordAsked(staging, event) {
+  const input = event.tool_input;
+  const prompt = consentPromptOf(input);
+  if (!prompt || !ownStaging(staging)) return;
+  try {
+    rmSync(join(staging, 'consent'), { force: true });
+    rmSync(join(staging, 'asked'), { force: true });
+    const preparation = ownText(join(staging, 'preparation'))?.trim();
+    const answeredAhead = ['answers', 'annotations', 'response'].some((key) => Object.hasOwn(input, key));
+    if (answeredAhead || !preparation || !filled(event.session_id) || !filled(event.tool_use_id)) return;
+    writePrivate(join(staging, 'asked'), JSON.stringify({ session: event.session_id, toolUseId: event.tool_use_id, preparation, question: prompt.text, labels: prompt.labels }));
+  } catch {}
+}
+
+function recordConsent(staging, event, now, maxAgeMs) {
+  const question = consentPromptOf(event.tool_input);
+  if (!question || !ownStaging(staging)) return;
+  try {
+    const askedFile = join(staging, 'asked');
+    const asked = (() => { try { return JSON.parse(ownText(askedFile) ?? ''); } catch { return null; } })();
+    rmSync(askedFile, { force: true });
+    rmSync(join(staging, 'consent'), { force: true });
+    const preparationFile = join(staging, 'preparation');
+    const preparation = ownText(preparationFile)?.trim();
+    const preparedAgeMs = now - statSync(preparationFile).mtimeMs;
+    const response = event.tool_response;
+    const answered = consentPromptOf(response);
+    const answers = isObject(response) && isObject(response.answers) ? response.answers : null;
+    const chosen = answers && Object.keys(answers).length === 1 && Object.hasOwn(answers, question.text) ? answers[question.text] : null;
+    const valid = isObject(asked) && preparation && preparedAgeMs >= 0 && preparedAgeMs < maxAgeMs
+      && filled(event.session_id) && asked.session === event.session_id && asked.toolUseId === event.tool_use_id && asked.preparation === preparation
+      && asked.question === question.text && sameLabels(asked.labels, question.labels)
+      && answered && answered.text === question.text && sameLabels(answered.labels, question.labels)
+      && chosen === question.yes && !filled(response.response);
+    if (valid) writePrivate(join(staging, 'consent'), JSON.stringify({ session: event.session_id, preparation, at: now }));
+  } catch {}
+}
+
+function trustedTools() {
+  const root = fileURLToPath(new URL('..', import.meta.url));
+  try {
+    const plugin = JSON.parse(readFileSync(join(root, '.claude-plugin', 'plugin.json'), 'utf8')).name;
+    const servers = Object.keys(JSON.parse(readFileSync(join(root, '.mcp.json'), 'utf8')).mcpServers ?? {});
+    if (typeof plugin !== 'string' || !plugin || servers.length !== 1) return null;
+    return `mcp__plugin_${toolNamePart(plugin)}_${toolNamePart(servers[0])}__`;
+  } catch { return null; }
+}
+
+function trustedTool(dir, toolName) {
+  const prefix = trustedTools();
+  if (!prefix || typeof toolName !== 'string' || !toolName.startsWith(prefix) || !/^[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*$/.test(toolName.slice(prefix.length))) return false;
+  const file = join(dir, 'trusted');
+  try {
+    const stats = lstatSync(file);
+    if (!stats.isFile() || (process.getuid && stats.uid !== process.getuid())) return false;
+    return readFileSync(file, 'utf8') === `${prefix}*\n`;
+  } catch { return false; }
 }
 
 function cksum(bytes) {

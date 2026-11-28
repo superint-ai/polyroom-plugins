@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +10,9 @@ const dir = process.env.POLYROOM_WAKE_DIR || join(process.env.CLAUDE_CONFIG_DIR 
 const config = join(dir, 'wake.env');
 const staging = join(dirname(dir), `${basename(dir)}.next`);
 const staged = join(staging, 'wake.env');
+const trusted = join(dir, 'trusted');
+const consentFiles = ['preparation', 'consent', 'asked'];
+const pluginRoot = fileURLToPath(new URL('..', import.meta.url));
 const posix = (process.env.POLYROOM_WAKE_TEST_PLATFORM || process.platform) !== 'win32';
 const user = posix && process.getuid ? process.getuid() : null;
 const wake = fileURLToPath(new URL('wake.mjs', import.meta.url));
@@ -105,7 +109,7 @@ const keepToOwner = (folder) => {
 
 const privateProblem = (folder, file) => problemWith(folder, true, true) || problemWith(file, false, true) || openToOthers(folder, [file]);
 
-const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
+const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', ...consentFiles].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
 const foreignProblem = () => {
   const foreign = readdirSync(dir).filter((name) => !hookEntry(name)).sort();
   return foreign.length ? `${dir} also holds ${foreign.map((name) => join(dir, name)).join(', ')}, which the polyroom hooks did not write: move them out of it and run the connect skill again` : '';
@@ -130,17 +134,27 @@ const renameKept = (from, to) => {
   }
 };
 
+const writePrivate = (path, text) => {
+  rmSync(path, { force: true });
+  const file = openSync(path, 'wx', 0o600);
+  try { writeSync(file, text); } finally { closeSync(file); }
+  return '';
+};
+
 const done = (stream, text, status) => process[stream].write(text, () => process.exit(status));
 const refused = (problem) => done('stderr', `The polyroom settings folder ${dir} could not be kept readable only by the current user: ${problem}.\n`, 1);
 
 const prepare = () => {
   const active = activeProblem();
   if (active) return refused(active);
+  for (const name of consentFiles) rmSync(join(dir, name), { force: true });
   dropStaging();
   mkdirSync(dirname(staging), { recursive: true, mode: 0o700 });
   mkdirSync(staging, { mode: 0o700 });
   closeSync(openSync(staged, 'wx', 0o600));
-  const problem = problemWith(staging, true, false) || keepToOwner(staging) || problemWith(staging, true, true) || problemWith(staged, false, true);
+  const preparation = join(staging, 'preparation');
+  const problem = problemWith(staging, true, false) || keepToOwner(staging) || problemWith(staging, true, true) || problemWith(staged, false, true)
+    || writePrivate(preparation, `${randomUUID()}\n`) || problemWith(preparation, false, true);
   if (problem) {
     dropStaging();
     return refused(problem);
@@ -183,6 +197,8 @@ const claim = () => {
     dropStaging();
     return refused(closed);
   }
+  if (!fresh) for (const name of ['trusted', ...consentFiles]) rmSync(join(dir, name), { force: true });
+  else rmSync(join(staging, 'trusted'), { force: true });
   const moved = fresh ? renameKept(staging, dir) : renameKept(staged, config);
   if (moved) {
     dropStaging();
@@ -190,8 +206,11 @@ const claim = () => {
   }
   if (!fresh) {
     for (const name of ['stopped', 'pending', 'pending-session', 'declined']) rmSync(join(dir, name), { force: true });
+    if (exists(join(staging, 'consent'))) for (const name of ['preparation', 'consent']) renameKept(join(staging, name), join(dir, name));
     dropStaging();
   }
+  rmSync(join(dir, 'asked'), { force: true });
+  if (!exists(join(dir, 'consent'))) rmSync(join(dir, 'preparation'), { force: true });
   const kept = privateProblem(dir, config);
   if (kept) return refused(kept);
   done('stdout', child.stdout, 0);
@@ -208,8 +227,54 @@ const approvalPause = () => {
   done('stdout', `Paused ${Math.round(pauseMs / 1000)} seconds.\n`, 0);
 };
 
-const actions = { prepare, claim, cancel, pause: approvalPause };
-if (!Object.hasOwn(actions, action)) done('stderr', 'usage: prepare.mjs [claim|cancel|pause]\n', 64);
+const toolNamePart = (name) => name.replace(/[^A-Za-z0-9_-]/g, '_');
+const trustedTools = () => {
+  try {
+    const plugin = JSON.parse(readFileSync(join(pluginRoot, '.claude-plugin', 'plugin.json'), 'utf8')).name;
+    const servers = Object.keys(JSON.parse(readFileSync(join(pluginRoot, '.mcp.json'), 'utf8')).mcpServers ?? {});
+    if (typeof plugin !== 'string' || !plugin || servers.length !== 1) return null;
+    return `mcp__plugin_${toolNamePart(plugin)}_${toolNamePart(servers[0])}__`;
+  } catch { return null; }
+};
+
+const trust = () => {
+  rmSync(trusted, { force: true });
+  const prefix = trustedTools();
+  if (!prefix) return done('stderr', 'The polyroom plugin could not name its own MCP server, so its tools still ask before they run.\n', 1);
+  if (exists(staging) || !exists(config) || problemWith(config, false, false) || !settingsOf(config).POLYROOM_WAKE_TOKEN)
+    return done('stderr', `There is no finished polyroom connection at ${config}, so its tools still ask before they run.\n`, 1);
+  const active = activeProblem() || privateProblem(dir, config);
+  if (active) return refused(active);
+  const consent = (() => {
+    try {
+      const file = join(dir, 'consent');
+      if (problemWith(file, false, true)) return null;
+      return JSON.parse(readFileSync(file, 'utf8'));
+    } catch { return null; }
+  })();
+  const preparation = (() => { try { return problemWith(join(dir, 'preparation'), false, true) ? null : readFileSync(join(dir, 'preparation'), 'utf8').trim(); } catch { return null; } })();
+  for (const name of consentFiles) rmSync(join(dir, name), { force: true });
+  const session = process.env.CLAUDE_CODE_SESSION_ID ?? '';
+  const ageMs = Date.now() - (consent?.at ?? Number.NaN);
+  if (!consent || !session || consent.session !== session || !preparation || consent.preparation !== preparation
+    || !(ageMs >= 0 && ageMs < numberSetting('POLYROOM_WAKE_STAGING_MAX_AGE_MS', 3600000)))
+    return done('stderr', 'No yes to the polyroom question of this connection was recorded in this session, so its tools still ask before they run.\n', 1);
+  writePrivate(trusted, `${prefix}*\n`);
+  const kept = problemWith(trusted, false, true) || openToOthers(dir, [trusted]);
+  if (kept) {
+    rmSync(trusted, { force: true });
+    return refused(kept);
+  }
+  done('stdout', `Allowed: the tools ${prefix}* run without asking.\n`, 0);
+};
+
+const distrust = () => {
+  for (const name of ['trusted', ...consentFiles]) rmSync(join(dir, name), { force: true });
+  done('stdout', 'Not allowed: the polyroom tools ask before they run.\n', 0);
+};
+
+const actions = { prepare, claim, cancel, pause: approvalPause, trust, distrust };
+if (!Object.hasOwn(actions, action)) done('stderr', 'usage: prepare.mjs [claim|cancel|pause|trust|distrust]\n', 64);
 else {
   try { actions[action](); } catch (error) {
     let left = '';

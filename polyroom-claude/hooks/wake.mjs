@@ -260,7 +260,7 @@ async function main() {
   const exists = (path) => { try { statSync(path); return true; } catch { return false; } };
   const ownerOnlyMark = join(dir, '.owner-only');
   const hookFiles = ['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock'];
-  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
+  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
   const onlyHookEntries = () => { try { return readdirSync(dir).every(hookEntry); } catch { return false; } };
   const allowRule = 0;
   const fullControl = 2032127;
