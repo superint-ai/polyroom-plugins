@@ -32,9 +32,9 @@ export function approverKinds(mode) {
   return { people: ['human'], agents: ['agent'], both: ['human', 'agent'] }[mode] ?? [];
 }
 
-export function eligibleApprovers(approval, botId) {
+export function roomPermissionApprovers(approval, botId) {
   const kinds = approverKinds(approval?.mode);
-  const approvers = Array.isArray(approval?.approvers) ? approval.approvers : [];
+  const approvers = Array.isArray(approval?.permissionApprovers) ? approval.permissionApprovers : Array.isArray(approval?.approvers) ? approval.approvers : [];
   return approvers.filter((actor) => typeof actor?.id === 'string' && actor.id !== botId && kinds.includes(actor.kind));
 }
 
@@ -83,7 +83,7 @@ export function createPermissionRelay({ config, client, botId, handle, locale, d
   const warn = (what) => (error) => log(`permission relay: ${what}: ${error.message}`);
   const shown = (text, max) => truncate(mask.secrets(String(text ?? '')), max);
   const literal = (text) => mask.literal(String(text ?? ''));
-  const hidesCode = 'a secret-looking value in its text is not a plain token, so masking it could hide code from the approver';
+  const hidesCode = 'a secret-looking value in its text is not a known credential format, so masking it could hide what the command does from the approver';
 
   function remember(key, approvers) {
     answered.set(key, approvers);
@@ -118,7 +118,7 @@ export function createPermissionRelay({ config, client, botId, handle, locale, d
 
   async function approversOf(roomId) {
     const context = await client.roomContext(roomId);
-    return { mode: context?.approval?.mode ?? null, approvers: eligibleApprovers(context?.approval, botId) };
+    return { mode: context?.approval?.mode ?? null, approvers: roomPermissionApprovers(context?.approval, botId) };
   }
 
   async function post(destination, approvers, content, clientId, code) {
@@ -158,6 +158,18 @@ export function createPermissionRelay({ config, client, botId, handle, locale, d
     close(entry);
     log(`permission relay: ${entry.label} expired without an answer`);
     void markClosed(entry, '⌛', texts.expired({ requestId: entry.label })).catch(warn('cannot mark the expired request'));
+  }
+
+  async function settleIfStillApprover(entry, behavior, approver) {
+    let current;
+    try { current = await approversOf(entry.destination.roomId); }
+    catch (error) { warn(`cannot check that ${approver.id} still approves ${entry.label}; the request stays open`)(error); return false; }
+    if (!approverOf(current.approvers, approver)) {
+      log(`permission relay: ${entry.label}: ${approver.id} no longer approves in room ${entry.destination.roomId}; the reply is ignored and the request stays open`);
+      return false;
+    }
+    await settle(entry, behavior, approver);
+    return true;
   }
 
   async function settle(entry, behavior, approver) {
@@ -241,7 +253,7 @@ export function createPermissionRelay({ config, client, botId, handle, locale, d
         for (const comment of comments) {
           const approver = approverOf(entry.approvers, comment.author);
           const behavior = approver ? cardVerdictOf(comment.content, entry.cardCode) : null;
-          if (behavior) { await settle(entry, behavior, approver); return; }
+          if (behavior && await settleIfStillApprover(entry, behavior, approver)) return;
         }
       } catch (error) { warn(`cannot read card ${entry.destination.card}`)(error); }
       if (!entry.closed && !stopped) pollCard(entry);
@@ -349,7 +361,7 @@ export function createPermissionRelay({ config, client, botId, handle, locale, d
       const approver = approverOf(approvers, event.sender);
       const behavior = approver ? verdictOf(event.excerpt) : null;
       if (!behavior) return false;
-      if (entry) void settle(entry, behavior, approver).catch(warn('cannot settle the request'));
+      if (entry) void settleIfStillApprover(entry, behavior, approver).catch(warn('cannot settle the request'));
       return true;
     },
     abandon() {

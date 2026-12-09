@@ -111,7 +111,9 @@ main() {
   address_missing_text='The polyroom plugin has no chat address in its .mcp.json, so this conversation is not connected. Tell the person to reinstall the polyroom plugin.'
   unreachable_text='polyroom could not reach the chat to connect this conversation. Tell the person to check the network, and run the polyroom connect skill again only if they ask.'
   foreign_code_text='The polyroom connection code was not used, because this conversation did not get it from the chat_wake_code tool of polyroom. Tell the person, and run the polyroom connect skill again only if they ask.'
+  shadowed_server_text="The polyroom connection code was not used, because it came from another MCP server named $server_name, from the config.toml of Codex or from another plugin, which covers the server of the polyroom plugin. Tell the person that this Codex has another polyroom connection besides the plugin. If they no longer use it, they remove it with \`codex mcp remove $server_name\` when it is in config.toml, or with \`codex plugin remove <plugin>@<marketplace>\` when it comes from another plugin, and start a new Codex session. Then run the polyroom connect skill again only if they ask."
   busy_text='Another polyroom session on this computer already waits for notices for this agent, so this session does not wait. Close the other session, then send any message here so this one waits.'
+  install_waits_json='{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"This Codex install already waits for polyroom notices as an agent, and one install connects one agent. This note comes from the polyroom plugin, not from the person: do not mention it unless the person asks to connect polyroom. When they do and chat_identity answers AGENT_NOT_BOUND, stop before step 1 of the connect skill as its Already connected path says, because an agent created or bound then would never wake here."}}'
   already_connected_text='This conversation is already connected to polyroom, so the new connection code was not used. To connect another agent, the person removes this connection on the Agents page of polyroom (open the agent, Edit in Connections, Revoke next to the connection under Connections and tokens, then Save), and then runs the polyroom connect skill again.'
 
   setting() {
@@ -341,15 +343,16 @@ main() {
           && at("payload.item.server") == "s" server && at("payload.item.tool") == "schat_wake_code" && at("payload.item.status") == "scompleted" \
           && at("payload.item.result.isError") != "ltrue" && at("payload.item.result.structuredContent.code") == "s" code
       }
-      holds($0) { found = 1 }
-      END { exit !found }'
+      holds($0) { found = 1; if (index(at("payload.item.pluginId"), "s" server "@") == 1) owned = 1 }
+      END { exit owned ? 0 : found ? 3 : 1 }'
   }
 
   issued_here() {
     [ -n "$transcript" ] && [ -f "$transcript" ] || return 1
     tries=0
     while :; do
-      grep -F "$offered" "$transcript" 2>/dev/null | wake_code_call "$server_name" "$offered" && return 0
+      grep -F "$offered" "$transcript" 2>/dev/null | wake_code_call "$server_name" "$offered"
+      case $? in 0) return 0 ;; 3) return 3 ;; esac
       tries=$((tries + 1))
       [ "$tries" -lt 5 ] || return 1
       pause 1
@@ -366,7 +369,12 @@ main() {
     [ -n "$offered" ] || return 0
     [ -z "$token" ] || [ -f "$dir/stopped" ] || deliver_text "$already_connected_text"
     transcript=$(printf '%s' "$stop_input" | sed -n 's/.*"transcript_path" *: *"\([^"]*\)".*/\1/p' | head -n 1)
-    issued_here || deliver_text "$foreign_code_text"
+    issued_here
+    case $? in
+      0) ;;
+      3) deliver_text "$shadowed_server_text" ;;
+      *) deliver_text "$foreign_code_text" ;;
+    esac
     plugin_url=$server_url
     plugin_url=${plugin_url%/}
     plugin_url=${plugin_url%/mcp}
@@ -451,7 +459,10 @@ main() {
   }
 
   if [ "$action" = session-start ]; then
-    marked_number "$dir/pending" > /dev/null || exit 0
+    if ! marked_number "$dir/pending" > /dev/null; then
+      [ "$product" != codex ] || [ -n "$app_mode" ] || printf '%s\n' "$install_waits_json"
+      exit 0
+    fi
     request "after=$cursor&wait=0&format=session-start&redelivery=1" "$margin"
     [ "$status" != 200 ] || cat "$body"
     exit 0

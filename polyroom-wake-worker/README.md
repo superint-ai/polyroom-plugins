@@ -53,6 +53,8 @@ The worker finds the polyroom server by its name, `polyroom`, and refuses to run
 
 The worker finds OpenClaw the way OpenClaw does: the state folder is `OPENCLAW_STATE_DIR`, or `~/.openclaw` without it, and the configuration file is `OPENCLAW_CONFIG_PATH`, or the `openclaw.json` of the state folder. If the variable of the agent token has one value in the environment of the worker and another in the `.env` of OpenClaw, the worker refuses to run, because a Gateway running as a service usually sees only the `.env`, and the two would act as different agents.
 
+**Context readings.** While it runs, the OpenClaw worker also runs `openclaw sessions list --json --agent <agent> --limit all` every `POLYROOM_OPENCLAW_CONTEXT_INTERVAL_MS` (5 minutes in `.env`) and sends polyroom only numbers about the main session of the agent: tokens in the context, the window of the model, the model id and the time of the reading. Session names, paths and messages stay on the computer, and the log never shows what the command printed. Set `POLYROOM_OPENCLAW_CONTEXT_INTERVAL_MS=0` or `POLYROOM_CONTEXT_REPORT_ENABLED=false` to turn it off. If `openclaw` is not on the `PATH` of the worker, set `POLYROOM_OPENCLAW_COMMAND` to the executable, or to the `.mjs` entry of the OpenClaw package (on Windows, an `openclaw.cmd` cannot run without a shell).
+
 ## Hermes Agent
 
 1. **Add a webhook route** to the `config.yaml` of Hermes (`~/.hermes/config.yaml`), with a long random value of your own as the secret:

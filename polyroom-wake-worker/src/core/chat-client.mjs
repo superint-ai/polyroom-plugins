@@ -134,7 +134,8 @@ export function createChatClient({
     const payload = await callTool('chat_identity', {}, initializeTimeoutMs);
     const bot = payload?.identity;
     if (typeof bot?.id !== 'string' || !botIdPattern.test(bot.id)) throw new Error('chat_identity returned an unexpected identity');
-    return { id: bot.id, handle: typeof bot.handle === 'string' ? bot.handle : null, locale: noticeLocaleOf(payload.locale) ?? noticeLocaleOf(payload.defaultLocale) };
+    return { id: bot.id, handle: typeof bot.handle === 'string' ? bot.handle : null, companyId: typeof payload.companyId === 'string' && botIdPattern.test(payload.companyId) ? payload.companyId : null,
+      locale: noticeLocaleOf(payload.locale) ?? noticeLocaleOf(payload.defaultLocale) };
   }
 
   let declaredNoticeKinds = null;

@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
 import { open, readdir } from 'node:fs/promises';
-import { readFileSync, renameSync } from 'node:fs';
+import { readFileSync, renameSync, statSync } from 'node:fs';
 import { basename, join, resolve, sep } from 'node:path';
 import { retryAfterMs } from '../chat-client.mjs';
 import { writeJsonAtomic } from '../state.mjs';
 import { createWait } from '../wait.mjs';
 import { hourOf, minuteOf, priceTier } from './calls.mjs';
-import { claudeEntry, claudeMarkers, claudePrompt, claudeTokens, mergeRaw } from './claude.mjs';
-import { codexEvent, codexHeader, codexIdentities, codexMarkers, codexSessionIdPattern } from './codex.mjs';
+import { claudeEntryOf, claudeMarkers, claudePrompt, claudeTokens, mergeRaw, parseLine } from './claude.mjs';
+import { codexEventOf, codexHeader, codexIdentities, codexMarkers, codexSessionIdPattern } from './codex.mjs';
+import { claudeContextReading, codexContextReading, combineClaudeReadings, contextIdPattern, mergeReading, newerReading, normalizeReading, statuslineReading, timeOf } from './context.mjs';
+import { createContextSender } from './context-sender.mjs';
 import { readFirstLine, readHead, readNewLines } from './lines.mjs';
 
 const hourMs = 3_600_000;
@@ -24,7 +26,20 @@ export function longPromptTiersOf(value) {
 }
 const validIds = (value) => Array.isArray(value) && value.every((id) => typeof id === 'string' && codexSessionIdPattern.test(id));
 
-export const freshUsageState = (botId) => ({ botId, since: null, prunedBefore: null, codexSessions: [], unassignedSessions: [], files: {}, calls: {}, sessions: {}, buckets: {}, hours: {} });
+export const freshContextState = () => ({ claude: null, readings: {}, sent: {} });
+export const freshUsageState = (botId) => ({ botId, since: null, prunedBefore: null, codexSessions: [], unassignedSessions: [], files: {}, calls: {}, sessions: {}, buckets: {}, hours: {}, context: freshContextState() });
+
+const sentTimes = (value) => typeof value === 'string' || (isObject(value) && typeof value.measuredAt === 'string' && (value.planMeasuredAt === null || typeof value.planMeasuredAt === 'string'));
+const validContextState = (value) => isObject(value) && (value.claude === null || isObject(value.claude)) && isObject(value.readings) && isObject(value.sent)
+  && Object.values(value.readings).every(isObject) && Object.values(value.sent).every(sentTimes);
+const withPlanTime = (reading) => normalizeReading({ ...reading,
+  planMeasuredAt: reading.planMeasuredAt === undefined ? (Array.isArray(reading.planWindows) && reading.planWindows.length ? reading.measuredAt : null) : reading.planMeasuredAt });
+
+function upgradeContextState(context) {
+  const readings = Object.fromEntries(Object.entries(context.readings).map(([scope, reading]) => [scope, withPlanTime(reading)]).filter(([, reading]) => reading));
+  const sent = Object.fromEntries(Object.entries(context.sent).map(([scope, at]) => [scope, typeof at === 'string' ? { measuredAt: at, planMeasuredAt: null } : at]));
+  return { claude: context.claude ? withPlanTime(context.claude) : null, readings, sent };
+}
 
 export function usageStateFile(directory, handle, botId) {
   return join(directory, `usage-${handle}.${botId}.json`);
@@ -50,6 +65,7 @@ export function loadUsageState(file, botId, log) {
     log(`the usage state file ${basename(file)} belongs to bot ${data.botId ?? 'unknown'}, not ${botId}; usage is counted again from POLYROOM_USAGE_SINCE`);
     return freshUsageState(botId);
   }
+  data.context = validContextState(data.context) ? upgradeContextState(data.context) : freshContextState();
   return data;
 }
 
@@ -130,6 +146,9 @@ export function createUsageReporter({ config, dataDirectory, handle, version, lo
   let lastUnassigned = -1;
   const round = { late: 0, unreadable: new Map(), skippedLines: 0, shrank: 0 };
   const report = { state: 'waiting_identity', lastReportAt: null, lastError: null, lastErrorAt: null, problems: [], unassignedCodexSessions: 0, lateCalls: 0 };
+  const contextConfig = config.context ?? null;
+  const contextSender = contextConfig ? createContextSender({ url: contextConfig.url, authorization: config.authorization, userAgent: config.userAgent, timeoutMs: config.timeoutMs,
+    fallbackWaitMs: config.intervalMs, fetch, clock, log, signal: stopping.signal }) : null;
 
   const fail = (message) => {
     report.lastError = message;
@@ -168,8 +187,23 @@ export function createUsageReporter({ config, dataDirectory, handle, version, lo
     }
   }
 
+  function noteClaudeContext(parsed) {
+    const reading = claudeContextReading(parsed, contextConfig.windows);
+    if (reading && newerReading(reading, state.context.claude)) state.context.claude = reading;
+  }
+
+  function noteCodexContext(parsed, fileState) {
+    const scope = fileState.header?.id;
+    if (!scope || !state.codexSessions.includes(scope) || !contextIdPattern.test(scope)) return;
+    const previous = state.context.readings[scope] ?? null;
+    const reading = codexContextReading(parsed, { scope, model: fileState.context?.model ?? null, previous });
+    if (reading) state.context.readings[scope] = mergeReading(previous, reading);
+  }
+
   function takeClaude(line) {
-    const entry = claudeEntry(line);
+    const parsed = parseLine(line);
+    if (contextConfig) noteClaudeContext(parsed);
+    const entry = claudeEntryOf(parsed);
     if (!entry) return;
     const known = state.calls[entry.key];
     if (known) {
@@ -188,7 +222,9 @@ export function createUsageReporter({ config, dataDirectory, handle, version, lo
   }
 
   function takeCodex(line, fileState) {
-    const event = codexEvent(line, fileState, state.sessions);
+    const parsed = parseLine(line);
+    const event = codexEventOf(parsed, fileState, state.sessions);
+    if (contextConfig) noteCodexContext(parsed, fileState);
     if (!event || !counts(event.at)) return;
     const call = { source: 'codex', provider: event.provider, model: event.model, priceTier: tierOf(event.model, event.prompt), at: event.at, tokens: event.tokens };
     if (closed(call)) { round.late += 1; return; }
@@ -361,6 +397,52 @@ export function createUsageReporter({ config, dataDirectory, handle, version, lo
     for (const hour of Object.keys(state.hours)) if (Date.parse(hour) <= newest && !Object.values(state.buckets).some((bucket) => bucket.periodStart === hour)) delete state.hours[hour];
   }
 
+  function readStatusline() {
+    const file = contextConfig.statuslineFile;
+    if (!file) return null;
+    try {
+      if (statSync(file).size > config.lineMaxBytes) {
+        contextSender.problem('statusline:size', 'the statusLine capture file is larger than POLYROOM_USAGE_LINE_MAX_BYTES and was left out');
+        return null;
+      }
+      return statuslineReading(JSON.parse(readFileSync(file, 'utf8')), config.claudeDir);
+    } catch (error) {
+      if (error.code !== 'ENOENT') contextSender.problem(`statusline:${error.code ?? error.name}`, `the statusLine capture file could not be read (${error.code ?? error.name})`);
+      return null;
+    }
+  }
+
+  const alreadySent = (reading) => {
+    const sent = state.context.sent[reading.scope];
+    return Boolean(sent) && sent.measuredAt === reading.measuredAt && sent.planMeasuredAt === reading.planMeasuredAt;
+  };
+  const pendingReadings = () => Object.values(state.context.readings).filter((reading) => !alreadySent(reading));
+
+  function pruneContext() {
+    const { readings, sent } = state.context;
+    const oldest = clock.now() - config.keepHours * hourMs;
+    for (const [scope, reading] of Object.entries(readings)) {
+      if (scope === '' || !alreadySent(reading) || Math.max(timeOf(reading.measuredAt), timeOf(reading.planMeasuredAt)) >= oldest) continue;
+      delete readings[scope];
+    }
+    for (const scope of Object.keys(sent)) if (!readings[scope]) delete sent[scope];
+  }
+
+  async function sendContext() {
+    if (config.claudeDir) {
+      const combined = combineClaudeReadings(state.context.claude, readStatusline(), clock.now());
+      if (combined) state.context.readings[''] = mergeReading(state.context.readings[''] ?? null, combined);
+    }
+    const delivered = await contextSender.send(pendingReadings());
+    for (const reading of delivered) state.context.sent[reading.scope] = { measuredAt: reading.measuredAt, planMeasuredAt: reading.planMeasuredAt };
+    pruneContext();
+  }
+
+  function contextStatus() {
+    if (contextSender) return { state: 'on', ...contextSender.status(), pendingReadings: state ? pendingReadings().length : 0, scopes: state ? Object.keys(state.context.readings).length : 0 };
+    return config.contextProblems?.length ? { state: 'stopped_config', problems: config.contextProblems } : { state: 'off' };
+  }
+
   async function tick() {
     if (!chatTiers && clock.now() >= retryAt) await askTiers();
     if (stopped) return;
@@ -369,6 +451,10 @@ export function createUsageReporter({ config, dataDirectory, handle, version, lo
     if (!stopped && clock.now() >= retryAt) {
       await send();
       prune();
+    }
+    if (!stopped && contextSender) {
+      try { await sendContext(); }
+      catch (error) { contextSender.problem(`round:${error.code ?? error.name}`, `the context round failed (${error.code ?? error.name})`); }
     }
     if (!stopped) save();
   }
@@ -443,7 +529,7 @@ export function createUsageReporter({ config, dataDirectory, handle, version, lo
     status() {
       const pendingRows = state ? Object.values(state.buckets).filter((bucket) => bucket.dirty).length : 0;
       const { problems, ...rest } = report;
-      return { ...rest, pendingRows, since: state?.since ?? null, ...(problems.length ? { problems } : {}) };
+      return { ...rest, pendingRows, since: state?.since ?? null, ...(problems.length ? { problems } : {}), ...(config.context !== undefined || config.contextProblems ? { context: contextStatus() } : {}) };
     },
   };
 }

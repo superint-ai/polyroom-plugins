@@ -1,5 +1,6 @@
 import { integer, text } from '../config.mjs';
 import { parseLongPromptTiers } from './calls.mjs';
+import { botRouteUrl, readContextConfig } from './context.mjs';
 
 const usageNumbers = [
   ['POLYROOM_USAGE_REPORT_INTERVAL_MS', 'intervalMs', 1000, 86_400_000],
@@ -11,11 +12,7 @@ const usageNumbers = [
 
 export const connections = ['subscription', 'api'];
 
-export function usageUrl(mcpUrl) {
-  const url = new URL(mcpUrl);
-  url.pathname = url.pathname.replace(/\/mcp\/?$/, '/usage');
-  return url.href;
-}
+export const usageUrl = (mcpUrl) => botRouteUrl(mcpUrl, 'usage');
 
 export function readUsageConfig(env, { url, authorization, userAgent }) {
   const claudeDir = text(env, 'POLYROOM_USAGE_CLAUDE_DIR');
@@ -31,7 +28,8 @@ export function readUsageConfig(env, { url, authorization, userAgent }) {
   if (sinceText && (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?(Z|[+-]\d{2}:\d{2})$/.test(sinceText) || Number.isNaN(since))) {
     problems.push('POLYROOM_USAGE_SINCE must be empty or an ISO date and time with the time zone, such as 2026-10-17T00:00:00-03:00.');
   }
-  const config = { claudeDir, codexDir, connection, since, longPromptTiers, url: usageUrl(url), authorization, userAgent };
+  const context = readContextConfig(env, url);
+  const config = { claudeDir, codexDir, connection, since, longPromptTiers, url: usageUrl(url), authorization, userAgent, context: context.config, contextProblems: context.problems };
   for (const [name, key, min, max] of usageNumbers) config[key] = integer(env, name, min, max, problems);
   return problems.length ? { enabled: false, problems } : { enabled: true, config, problems };
 }

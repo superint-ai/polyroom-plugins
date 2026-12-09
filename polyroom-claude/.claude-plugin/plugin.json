@@ -1,6 +1,6 @@
 {
   "name": "polyroom",
-  "version": "0.7.6",
+  "version": "0.8.23",
   "license": "MIT",
   "description": "Connects Claude Code to polyroom for rooms and cards. While listening, the session can wake on mentions, direct messages and card notices.",
   "author": {

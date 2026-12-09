@@ -3,10 +3,11 @@ export const secretMask = '•••';
 const sensitiveName = /token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|client[_-]?secret|authorization|cookie/i;
 const ourPrefixes = ['s' + 'aw', 's' + 'wc', 's' + 'ac'].join('|');
 
+const vendorShapes = ['(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{24,}', 'whsec_[A-Za-z0-9+/=]{32,}', 're_[A-Za-z0-9]{8,}_[A-Za-z0-9]{16,}'];
 const pemPrivateKey = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
 const notAlphanumericBefore = '(?<![A-Za-z0-9])';
-const ourTokens = new RegExp(`${notAlphanumericBefore}(?:${ourPrefixes})_[A-Za-z0-9_-]+`, 'g');
-const tokenShapes = ['sk-[A-Za-z0-9_-]{16,}', '(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})', 'xox[bpas]-[A-Za-z0-9-]{10,}', 'AKIA[0-9A-Z]{16}(?![A-Za-z0-9])']
+const ourTokens = new RegExp(`${notAlphanumericBefore}(?:${ourPrefixes})_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])`, 'g');
+const tokenShapes = ['sk-[A-Za-z0-9_-]{16,}', '(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})', 'xox[bpas]-[A-Za-z0-9-]{10,}', 'AKIA[0-9A-Z]{16}(?![A-Za-z0-9])', ...vendorShapes]
   .map((shape) => new RegExp(`${notAlphanumericBefore}${shape}`, 'g'));
 const jwtStart = new RegExp(`${notAlphanumericBefore}eyJ`, 'g');
 const jwtPart = /[A-Za-z0-9_-]/;
@@ -23,9 +24,6 @@ const identifiers = /[A-Za-z0-9_.-]+/g;
 const separator = /[ \t]*[:=][ \t]*/y;
 const leadingScheme = new RegExp(`(?:${schemes})[ \\t]+`, 'iy');
 const yamlMapping = /^["']?[A-Za-z0-9_.-]+["']?[ \t]*:(?:[ \t]|$)/;
-const literalSpan = /^[^\s$`();|&<>"'\\]*$/;
-
-export const isLiteralSpan = (span) => literalSpan.test(span);
 
 const isQuote = (character) => character === '"' || character === "'";
 
@@ -50,7 +48,7 @@ function closingQuote(text, from, quote, beforeLineEnd) {
   return -1;
 }
 
-function maskJsonWebTokens(text, hide) {
+function maskJsonWebTokens(text) {
   let output = '', copied = 0, skipUntil = 0;
   jwtStart.lastIndex = 0;
   for (let start = jwtStart.exec(text); start; start = jwtStart.exec(text)) {
@@ -62,7 +60,6 @@ function maskJsonWebTokens(text, hide) {
     if (second === first + 1 || text[second] !== '.') continue;
     const third = runEnd(text, second + 1, jwtPart);
     if (third === second + 1) continue;
-    hide(text.slice(start.index, third));
     output += `${text.slice(copied, start.index)}${secretMask}`;
     copied = third;
     skipUntil = third;
@@ -71,7 +68,7 @@ function maskJsonWebTokens(text, hide) {
   return output + text.slice(copied);
 }
 
-function maskUserInfo(text, hide) {
+function maskUserInfo(text) {
   let output = '', copied = 0;
   urlScheme.lastIndex = 0;
   for (let scheme = urlScheme.exec(text); scheme; scheme = urlScheme.exec(text)) {
@@ -92,7 +89,6 @@ function maskUserInfo(text, hide) {
     const colon = userInfo.indexOf(':');
     const hidden = colon >= 0 ? (colon + 1 < userInfo.length ? start + colon + 1 : -1) : tokenLike.test(userInfo) ? start : -1;
     if (hidden >= 0) {
-      hide(text.slice(hidden, userEnd));
       output += `${text.slice(copied, hidden)}${secretMask}`;
       copied = userEnd;
     }
@@ -109,7 +105,7 @@ function parameterName(raw) {
   }
 }
 
-function maskSignedUrl(url, hide) {
+function maskSignedUrl(url) {
   const query = url.indexOf('?');
   if (query < 0) return url;
   const hash = url.indexOf('#', query);
@@ -121,7 +117,6 @@ function maskSignedUrl(url, hide) {
     const equals = parameter.indexOf('=');
     const name = names[index];
     if (equals < 0 || !(name === null || signedParameters.has(name) || (sas && sasParameters.has(name)))) return parameter;
-    hide(parameter.slice(equals + 1));
     return `${parameter.slice(0, equals)}=${secretMask}`;
   });
   return `${url.slice(0, query + 1)}${masked.join('&')}${url.slice(end)}`;
@@ -133,7 +128,7 @@ function maskedNextLine(text, valueStart) {
     const bodyStart = runEnd(text, breakAt + (text.startsWith('\r\n', breakAt) ? 2 : 1), /[ \t]/);
     const lineEnd = stopAt(text, bodyStart, /[\r\n]/);
     const body = text.slice(bodyStart, lineEnd).trimEnd();
-    if (body) return yamlMapping.test(body) ? null : { end: bodyStart + body.length, masked: `${text.slice(valueStart, bodyStart)}${secretMask}`, span: text.slice(valueStart, bodyStart + body.length) };
+    if (body) return yamlMapping.test(body) ? null : { end: bodyStart + body.length, masked: `${text.slice(valueStart, bodyStart)}${secretMask}` };
     breakAt = lineEnd;
   }
   return null;
@@ -147,8 +142,7 @@ function maskedValue(text, valueStart) {
     leadingScheme.lastIndex = tokenStart;
     const scheme = leadingScheme.exec(text)?.[0] ?? '';
     const close = closingQuote(text, tokenStart, quote, false);
-    return { end: close < 0 ? text.length : close + 1, masked: `${quote}${scheme}${secretMask}${close < 0 ? '' : quote}`,
-      span: text.slice(tokenStart + scheme.length, close < 0 ? text.length : close) };
+    return { end: close < 0 ? text.length : close + 1, masked: `${quote}${scheme}${secretMask}${close < 0 ? '' : quote}` };
   }
   leadingScheme.lastIndex = valueStart;
   const scheme = leadingScheme.exec(text)?.[0] ?? '';
@@ -156,15 +150,15 @@ function maskedValue(text, valueStart) {
   if (scheme && isQuote(text[tokenStart])) {
     const close = closingQuote(text, tokenStart + 1, text[tokenStart], true);
     const end = close < 0 ? stopAt(text, tokenStart, /[\r\n]/) : close + 1;
-    return { end, masked: `${scheme}${text[tokenStart]}${secretMask}${close < 0 ? '' : text[tokenStart]}`, span: text.slice(tokenStart + 1, close < 0 ? end : close) };
+    return { end, masked: `${scheme}${text[tokenStart]}${secretMask}${close < 0 ? '' : text[tokenStart]}` };
   }
   let end = scheme && /^digest/i.test(scheme) ? stopAt(text, tokenStart, /[\r\n]/) : stopAt(text, tokenStart, scheme ? /[\s"',;]/ : /[\s"'&,;]/);
   if (end === tokenStart) end = stopAt(text, tokenStart, /\s/);
   if (end === tokenStart) return null;
-  return { end, masked: `${scheme}${secretMask}`, span: text.slice(tokenStart, end) };
+  return { end, masked: `${scheme}${secretMask}` };
 }
 
-function maskKeyValues(text, hide) {
+function maskKeyValues(text) {
   let output = '', copied = 0;
   identifiers.lastIndex = 0;
   for (let name = identifiers.exec(text); name; name = identifiers.exec(text)) {
@@ -176,7 +170,6 @@ function maskKeyValues(text, hide) {
     const valueStart = separator.lastIndex;
     const value = maskedValue(text, valueStart);
     if (!value) continue;
-    hide(value.span);
     output += `${text.slice(copied, valueStart)}${value.masked}`;
     copied = value.end;
     identifiers.lastIndex = value.end;
@@ -184,22 +177,39 @@ function maskKeyValues(text, hide) {
   return output + text.slice(copied);
 }
 
-function maskWith(text, hide) {
-  const replaced = (match) => { hide(match); return secretMask; };
-  let value = text.replace(pemPrivateKey, replaced).replace(ourTokens, replaced);
-  for (const shape of tokenShapes) value = value.replace(shape, replaced);
-  value = maskUserInfo(maskJsonWebTokens(value, hide), hide).replace(urls, (url) => maskSignedUrl(url, hide));
-  return maskKeyValues(value, hide).replace(schemeValue, (match, scheme) => { hide(match.slice(scheme.length).trimStart()); return `${scheme} ${secretMask}`; });
+export function maskSecrets(text) {
+  let value = text.replace(pemPrivateKey, secretMask).replace(ourTokens, secretMask);
+  for (const shape of tokenShapes) value = value.replace(shape, secretMask);
+  value = maskUserInfo(maskJsonWebTokens(value)).replace(urls, maskSignedUrl);
+  return maskKeyValues(value).replace(schemeValue, (match, scheme) => `${scheme} ${secretMask}`);
 }
 
-export function maskSecrets(text) {
-  return maskWith(text, () => {});
+const strictBefore = '(?<=^|[\\s"\'=:,(])';
+const strictAfter = '(?=$|[\\s"\',;&)])';
+const strictShapes = [`(?:${ourPrefixes})_[A-Za-z0-9_-]{43}`, 'sk-[A-Za-z0-9_-]{16,}', 'gh[pousr]_[A-Za-z0-9]{20,}', 'github_pat_[A-Za-z0-9_]{20,}', 'xox[bpas]-[A-Za-z0-9-]{10,}', 'AKIA[0-9A-Z]{16}', ...vendorShapes]
+  .map((shape) => new RegExp(`${strictBefore}${shape}${strictAfter}`, 'g'));
+const strictJsonWebToken = new RegExp(`${strictBefore}(eyJ[A-Za-z0-9_-]+)\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+${strictAfter}`, 'g');
+const strictUserInfo = /(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}:\/\/[^\s"'<>`/?#@:$();|&\\]*:)[^\s"'<>`/?#@$();|&\\]+@/g;
+
+function isJsonWebTokenHeader(header) {
+  try {
+    const parsed = JSON.parse(Buffer.from(header, 'base64url').toString('utf8'));
+    return parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.alg === 'string';
+  } catch {
+    return false;
+  }
+}
+
+function maskStrict(text) {
+  let value = text;
+  for (const shape of strictShapes) value = value.replace(shape, secretMask);
+  value = value.replace(strictJsonWebToken, (match, header) => (isJsonWebTokenHeader(header) ? secretMask : match));
+  return value.replace(strictUserInfo, (match, start) => `${start}${secretMask}@`);
 }
 
 export function maskLiteral(text) {
-  let literal = true;
-  const masked = maskWith(text, (span) => { if (!isLiteralSpan(span)) literal = false; });
-  return literal ? masked : null;
+  const masked = maskStrict(text);
+  return maskSecrets(masked) === masked ? masked : null;
 }
 
 export function cutText(text, max) {

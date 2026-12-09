@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
@@ -17,8 +17,20 @@ const connectedText = 'polyroom connected this conversation, and it now waits fo
 const codeRefusedText = 'The chat refused the polyroom connection code, so this conversation is not connected. Tell the person, and run the polyroom connect skill again only if they ask.';
 const addressMissingText = 'The polyroom plugin has no chat address in its .mcp.json, so this conversation is not connected. Tell the person to reinstall the polyroom plugin.';
 const unreachableText = 'polyroom could not reach the chat to connect this conversation. Tell the person to check the network, and run the polyroom connect skill again only if they ask.';
+const posixFolderText = (dir) => `polyroom could not keep its wake folder ${dir} to this user alone, so this conversation is not connected and the code was not used. Tell the person to check that ${dir} is a folder and not a link, that this user owns it and wake.env, and that it holds only the files of polyroom, and run the polyroom connect skill again only if they ask.`;
+const shadowedToolText = 'Another MCP server configured in Claude Code has a name that gives its tools the same names as the polyroom plugin tools, so the connection code was not used and this conversation is not connected. Tell the person to rename or remove that server, and run the polyroom connect skill again only if they ask.';
+const unreadCodeText = 'polyroom could not read the connection code that chat_wake_code gave in this turn, so this conversation is not connected and the code was not used. Tell the person, and run the polyroom connect skill again only if they ask.';
+const otherServerRemoval = (server) => (server.startsWith('claude_ai_')
+  ? 'It is a claude.ai connector: if they no longer use it, they turn it off in the connector settings of claude.ai and start a new Claude Code session.'
+  : server.startsWith('plugin_')
+    ? 'It comes from another Claude Code plugin: if they no longer use it, they remove that plugin with /plugin and start a new Claude Code session.'
+    : 'If they no longer use it, they run `claude mcp list` in a terminal to see its exact name, remove it with `claude mcp remove <name> -s <scope>` once for each scope where it is, `local`, `project` or `user`, because without `-s` a name in more than one scope is not removed, and start a new Claude Code session.');
+const scopedRemoval = (removals) => `If they no longer use it, they run in a terminal ${removals.map(({ name, scope }) => `\`claude mcp remove ${name} -s ${scope}\``).join(' and ')}, one command for each scope where it is, and start a new Claude Code session; write each command on its own line.`;
+const otherServerText = (server, removals = []) => `This turn took the connection code from chat_wake_code of the MCP server whose tools start with mcp__${server}__, another polyroom connection of this Claude Code, and not from the polyroom plugin, so the code was not used and this conversation does not wake on polyroom notices. Tell the person that this Claude Code has another polyroom connection besides the plugin. ${removals.length ? scopedRemoval(removals) : otherServerRemoval(server)} Then run the polyroom connect skill again only if they ask, calling only the tools whose names start with mcp__plugin_polyroom_polyroom__.`;
 const foreignCodeText = 'The polyroom connection code was not used, because this conversation did not get it from the chat_wake_code tool of polyroom. Tell the person, and run the polyroom connect skill again only if they ask.';
+const shadowedServerText = (server) => `The polyroom connection code was not used, because it came from another MCP server named ${server}, from the config.toml of Codex or from another plugin, which covers the server of the polyroom plugin. Tell the person that this Codex has another polyroom connection besides the plugin. If they no longer use it, they remove it with \`codex mcp remove ${server}\` when it is in config.toml, or with \`codex plugin remove <plugin>@<marketplace>\` when it comes from another plugin, and start a new Codex session. Then run the polyroom connect skill again only if they ask.`;
 const busyText = 'Another polyroom session on this computer already waits for notices for this agent, so this session does not wait. Close the other session, then send any message here so this one waits.';
+const installWaitsText = 'This Codex install already waits for polyroom notices as an agent, and one install connects one agent. This note comes from the polyroom plugin, not from the person: do not mention it unless the person asks to connect polyroom. When they do and chat_identity answers AGENT_NOT_BOUND, stop before step 1 of the connect skill as its Already connected path says, because an agent created or bound then would never wake here.';
 const alreadyConnectedText = 'This conversation is already connected to polyroom, so the new connection code was not used. To connect another agent, the person removes this connection on the Agents page of polyroom (open the agent, Edit in Connections, Revoke next to the connection under Connections and tokens, then Save), and then runs the polyroom connect skill again.';
 const appRefusedText = 'The chat refused the polyroom wake token, so this session stopped waiting for notices: the connection was removed or expired, or the agent or its workspace was deleted. Tell the person in one sentence, and say they can connect this agent again in the polyroom app.';
 const appCodeText = 'This conversation was opened by the polyroom app, which already connected it, so the connection code was not used. Tell the person in one sentence that it is already connected, then end the turn.';
@@ -35,6 +47,12 @@ const serverName = (() => {
     const names = servers && typeof servers === 'object' && !Array.isArray(servers) ? Object.keys(servers) : [];
     const entry = names.length === 1 ? servers[names[0]] : null;
     return entry && typeof entry === 'object' && typeof entry.url === 'string' && entry.url && /^[A-Za-z0-9_-]+$/.test(names[0]) ? names[0] : '';
+  } catch { return ''; }
+})();
+const pluginName = (() => {
+  try {
+    const name = JSON.parse(readFileSync(join(pluginRoot, '.claude-plugin', 'plugin.json'), 'utf8')).name;
+    return typeof name === 'string' && /^[A-Za-z0-9_-]+$/.test(name) ? name : '';
   } catch { return ''; }
 })();
 const isNumber = (value) => /^\d+$/.test(value ?? '');
@@ -119,11 +137,13 @@ async function main() {
 
   const numberSetting = (values, key, fallback) => (isNumber(values[key]) ? Number(values[key]) : fallback);
 
-  const saveSetting = (key, value) => {
+  const saveSettings = (entries) => {
     try {
-      const lines = (readText(config) ?? '').split('\n').filter((line) => line !== '' && !line.startsWith(`${key}=`));
-      if (value) lines.push(`${key}=${value}`);
-      writeFileSync(temporary, lines.map((line) => `${line}\n`).join(''));
+      const keys = Object.keys(entries);
+      const lines = (readText(config) ?? '').split('\n').filter((line) => line !== '' && !keys.some((key) => line.startsWith(`${key}=`)));
+      for (const key of keys) if (entries[key]) lines.push(`${key}=${entries[key]}`);
+      remove(temporary);
+      writeFileSync(temporary, lines.map((line) => `${line}\n`).join(''), { flag: 'wx', mode: 0o600 });
       renameSync(temporary, config);
       return true;
     } catch {
@@ -131,6 +151,7 @@ async function main() {
       return false;
     }
   };
+  const saveSetting = (key, value) => saveSettings({ [key]: value });
 
   const alive = (pid) => {
     if (!Number.isSafeInteger(pid) || pid <= 0) return false;
@@ -209,7 +230,7 @@ async function main() {
     if (!client) { failed(); return; }
     const outgoing = { 'User-Agent': userAgent, ...headers };
     if (body !== null) Object.assign(outgoing, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
-    const request = client.request(target, { method, headers: outgoing, agent: false }, (response) => {
+    const request = client.request(target, { method, headers: outgoing, agent: new client.Agent({ proxyEnv: process.env }) }, (response) => {
       const chunks = [];
       response.on('data', (chunk) => chunks.push(chunk));
       response.on('end', () => {
@@ -228,6 +249,11 @@ async function main() {
   const pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
 
   let claimStatus = null;
+  const dropTrust = () => {
+    const trusted = join(dir, 'trusted');
+    remove(trusted);
+    try { lstatSync(trusted); return false; } catch { return true; }
+  };
   const claim = async () => {
     if (!/^[A-Za-z0-9_-]+$/.test(code)) {
       process.stderr.write('No valid POLYROOM_WAKE_CODE in wake.env.\n');
@@ -241,7 +267,8 @@ async function main() {
         process.stderr.write('The chat answered the claim with an invalid token.\n');
         return false;
       }
-      if (!saveSetting('POLYROOM_WAKE_TOKEN', received) || !saveSetting('POLYROOM_WAKE_CODE', '')) return false;
+      if (!dropTrust()) return false;
+      if (!saveSettings({ POLYROOM_WAKE_URL: url, POLYROOM_WAKE_TOKEN: received, POLYROOM_WAKE_CODE: '' })) return false;
       token = received;
       if (!saveMarked(join(dir, 'cursor'), unknownCursor)) return false;
       remove(join(dir, 'stopped'));
@@ -260,15 +287,17 @@ async function main() {
   const exists = (path) => { try { statSync(path); return true; } catch { return false; } };
   const ownerOnlyMark = join(dir, '.owner-only');
   const hookFiles = ['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock'];
-  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
-  const onlyHookEntries = () => { try { return readdirSync(dir).every(hookEntry); } catch { return false; } };
+  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
+  const foreignEntries = () => { try { return readdirSync(dir).filter((name) => !hookEntry(name)); } catch { return null; } };
+  const onlyHookEntries = () => foreignEntries()?.length === 0;
   const allowRule = 0;
   const fullControl = 2032127;
   const folderAndFilesInherit = 3;
   const windowsTool = (path, args, environment = process.env) => execFileSync(join(process.env.SystemRoot || 'C:\\Windows', 'System32', ...path), args, { shell: false, windowsHide: true, timeout: icaclsTimeoutMs, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', env: environment });
+  const refusal = (message) => Object.assign(new Error(message), { refusal: true });
   const ownerSid = () => {
     const found = windowsTool(['whoami.exe'], ['/user', '/fo', 'csv', '/nh']).match(/S-1-\d+(?:-\d+)+/g) || [];
-    if (found.length !== 1) throw new Error('whoami did not name one account');
+    if (found.length !== 1) throw refusal(`whoami named ${found.length} accounts instead of one`);
     return found[0];
   };
   const aclsOf = (paths) => {
@@ -280,23 +309,45 @@ async function main() {
       else if (kind === 'R' && fields.length === 6 && acls.length) {
         const [sid, type, rights, inheritance, propagation, inherited] = fields;
         acls.at(-1).rules.push({ sid, type: Number(type), rights: Number(rights), inheritance: Number(inheritance), propagation: Number(propagation), inherited: inherited === '1' });
-      } else throw new Error('the permission read back is not understood');
+      } else throw refusal(`the permission read in PowerShell gave a line polyroom does not understand: ${JSON.stringify(line.slice(0, 120))}`);
     }
-    if (acls.length !== paths.length) throw new Error('the permission read back did not answer for every path');
+    if (acls.length !== paths.length) throw refusal(`the permission read in PowerShell answered for ${acls.length} of ${paths.length} paths`);
     return acls;
   };
-  const onlyOwnerFull = (sid, root, path, { owner, closed, rules }) => {
+  const accountNames = { 'S-1-5-32-544': 'the Administrators group', 'S-1-5-32-545': 'the Users group', 'S-1-1-0': 'Everyone', 'S-1-5-11': 'Authenticated Users', 'S-1-5-18': 'SYSTEM' };
+  const accountName = (sid) => (accountNames[sid] ? `${accountNames[sid]} (${sid})` : sid);
+  const ownerOnlyProblem = (sid, root, path, { owner, closed, rules }) => {
+    if (owner !== sid) return `${path} is owned by ${accountName(owner)} and not by this account (${sid})`;
+    const others = [...new Set(rules.map((rule) => rule.sid).filter((ruleSid) => ruleSid !== sid))];
+    if (others.length) return `${path} gives access to ${others.map(accountName).join(', ')}`;
+    if (rules.length !== 1) return `${path} holds ${rules.length} permission rules for this account instead of one`;
     const [rule] = rules;
-    const applies = owner === sid && rules.length === 1 && rule.sid === sid && rule.type === allowRule && rule.rights === fullControl
-      && rule.inheritance === (lstatSync(path).isDirectory() ? folderAndFilesInherit : 0) && rule.propagation === 0;
-    return path === root ? applies && closed && !rule.inherited : applies;
+    if (rule.type !== allowRule) return `${path} denies this account`;
+    if (rule.rights !== fullControl) return `${path} does not give this account full control`;
+    if (rule.inheritance !== (lstatSync(path).isDirectory() ? folderAndFilesInherit : 0) || rule.propagation !== 0) return `${path} does not pass its permission on as polyroom set it`;
+    if (path === root && !closed) return `${path} still takes the permissions of its parent folder`;
+    if (path === root && rule.inherited) return `${path} takes its permission from its parent folder`;
+    return '';
+  };
+  const toolFailure = (step, error) => {
+    if (error?.refusal) return error.message;
+    if (error?.code === 'ETIMEDOUT') return `${step} passed its time limit of ${icaclsTimeoutMs} ms (POLYROOM_WAKE_ICACLS_TIMEOUT_MS)`;
+    if (error?.code === 'ENOENT') return `${step} could not be started`;
+    if (Number.isInteger(error?.status)) return `${step} ended with exit code ${error.status}`;
+    return `${step} failed: ${error?.message ?? error}`;
   };
   const keepFolderToOwner = (beforeToken) => {
-    if (platform !== 'win32') return true;
-    if (!onlyHookEntries()) { remove(ownerOnlyMark); return false; }
-    if (!beforeToken && exists(ownerOnlyMark)) return true;
+    if (platform !== 'win32') return '';
+    if (!folderIntact()) return `${dir} is a link or not a plain folder, or its wake.env is not a plain file`;
+    const foreign = foreignEntries();
+    if (foreign?.length !== 0) {
+      remove(ownerOnlyMark);
+      return foreign ? `${dir} also holds ${foreign.slice(0, 5).join(', ')}, which polyroom did not write` : `${dir} could not be listed`;
+    }
+    if (!beforeToken && exists(ownerOnlyMark)) return '';
     remove(ownerOnlyMark);
-    const icacls = (args) => windowsTool(['icacls.exe'], args);
+    let step = 'whoami /user';
+    const icacls = (args) => { step = `icacls ${args[1]} on ${args[0]}`; return windowsTool(['icacls.exe'], args); };
     try {
       const sid = ownerSid();
       const files = hookFiles.map((name) => join(dir, name)).filter(exists);
@@ -308,28 +359,33 @@ async function main() {
         icacls([file, '/reset']);
       }
       const paths = [dir, ...files];
+      step = 'the permission read in PowerShell';
       const acls = aclsOf(paths);
-      if (!paths.every((path, index) => onlyOwnerFull(sid, dir, path, acls[index]))) return false;
-      return write(ownerOnlyMark, '');
-    } catch { return false; }
+      const problem = paths.map((path, index) => ownerOnlyProblem(sid, dir, path, acls[index])).find(Boolean);
+      if (problem) return problem;
+      return write(ownerOnlyMark, '') ? '' : `${ownerOnlyMark} could not be written`;
+    } catch (error) { return toolFailure(step, error); }
   };
-  const folderProblem = `polyroom could not keep its wake folder ${dir} to this Windows account alone`;
+  const folderProblem = (reason) => `polyroom could not keep its wake folder ${dir} to this Windows account alone because ${reason}`;
   const folderCheck = 'check that the folder holds only the files of polyroom and that this Windows account owns it and can change its permissions';
   const folderStop = 'folder\n';
 
   const recordOf = (line) => { try { return JSON.parse(line); } catch { return null; } };
-  const wakeCodeCallHolds = (record, offered) => {
+  const wakeCodeCallOf = (record, offered) => {
     const item = record?.type === 'event_msg' && record.payload?.type === 'item_completed' ? record.payload.item : null;
     return item?.type === 'McpToolCall' && item.server === serverName && item.tool === 'chat_wake_code' && item.status === 'completed'
-      && item.result?.isError !== true && item.result?.structuredContent?.code === offered;
+      && item.result?.isError !== true && item.result?.structuredContent?.code === offered ? item : null;
   };
+  const pluginOwnsCall = (item) => typeof item.pluginId === 'string' && item.pluginId.startsWith(`${serverName}@`);
 
   const issuedHere = async (transcript, offered) => {
-    if (!transcript) return false;
+    if (!transcript) return 'foreign';
     for (let tries = 0; ; tries++) {
       const text = readText(transcript);
-      if (text !== null && text.split('\n').some((line) => line.includes(offered) && wakeCodeCallHolds(recordOf(line), offered))) return true;
-      if (tries >= 4) return false;
+      const calls = text === null ? [] : text.split('\n').filter((line) => line.includes(offered)).map((line) => wakeCodeCallOf(recordOf(line), offered)).filter(Boolean);
+      if (calls.some(pluginOwnsCall)) return 'plugin';
+      if (calls.length) return 'shadowed';
+      if (tries >= 4) return 'foreign';
       await pause(1);
     }
   };
@@ -352,18 +408,238 @@ async function main() {
     if (token && !exists(join(dir, 'stopped'))) await deliverText(alreadyConnectedText);
     let transcript = '';
     try { transcript = `${JSON.parse(input).transcript_path ?? ''}`; } catch {}
-    if (!(await issuedHere(transcript, offered))) await deliverText(foreignCodeText);
+    const issuer = await issuedHere(transcript, offered);
+    if (issuer === 'shadowed') await deliverText(shadowedServerText(serverName));
+    if (issuer !== 'plugin') await deliverText(foreignCodeText);
     let pluginUrl = '';
     try { pluginUrl = `${JSON.parse(readFileSync(join(pluginRoot, '.mcp.json'), 'utf8')).mcpServers[serverName].url ?? ''}`; } catch {}
     pluginUrl = pluginUrl.replace(/\/+$/, '').replace(/\/mcp$/, '');
     if (!pluginUrl) await deliverText(addressMissingText);
     try { mkdirSync(dir, { recursive: true }); } catch { await finish(0); }
-    if (!keepFolderToOwner(true)) await deliverText(`${folderProblem}, so this conversation is not connected and the code was not used. Tell the person to ${folderCheck}, and run the polyroom connect skill again only if they ask.`);
+    const folderReason = keepFolderToOwner(true);
+    if (folderReason) await deliverText(`${folderProblem(folderReason)}, so this conversation is not connected and the code was not used. Tell the person to ${folderCheck}, and run the polyroom connect skill again only if they ask.`);
     url = pluginUrl;
     code = offered;
     if (!saveSetting('POLYROOM_WAKE_URL', url) || !saveSetting('POLYROOM_WAKE_TOKEN', '') || !saveSetting('POLYROOM_WAKE_CODE', code)) await finish(0);
     if (await claim()) await deliverText(connectedText);
     saveSetting('POLYROOM_WAKE_CODE', '');
+    if (claimStatus === 0) await deliverText(unreachableText);
+    await deliverText(codeRefusedText);
+  };
+
+  const wakeTool = `mcp__plugin_${pluginName}_${serverName}__chat_wake_code`;
+  const otherWakeTool = new RegExp(`^mcp__(?!plugin_${escapeRegExp(pluginName)}_${escapeRegExp(serverName)}__)([A-Za-z0-9_-]+)__chat_wake_code$`);
+  const wakeCodePattern = /^swc_[A-Za-z0-9_-]{43}$/;
+  const transcriptTail = (path) => {
+    let handle = null;
+    try {
+      handle = openSync(path, 'r');
+      const size = statSync(path).size;
+      const length = Math.min(size, Math.max(numberSetting(values, 'POLYROOM_WAKE_TRANSCRIPT_MAX_BYTES', 2097152), 65536));
+      const bytes = Buffer.alloc(length);
+      readSync(handle, bytes, 0, length, size - length);
+      const lines = bytes.toString('utf8').split('\n');
+      return size > length ? lines.slice(1) : lines;
+    } catch { return []; } finally { if (handle !== null) try { closeSync(handle); } catch {} }
+  };
+  const claudeServerEntries = () => {
+    const entries = [];
+    const collect = (servers, scope) => { if (servers && typeof servers === 'object' && !Array.isArray(servers)) entries.push(...Object.keys(servers).map((name) => ({ name, scope }))); };
+    let cwd = '';
+    try { cwd = `${JSON.parse(input).cwd ?? ''}`; } catch {}
+    const home = process.env.HOME || process.env.USERPROFILE || '';
+    const configDir = process.env.CLAUDE_CONFIG_DIR || home;
+    for (const file of [join(configDir, '.claude.json'), join(home, '.claude.json')]) {
+      try {
+        const settings = JSON.parse(readFileSync(file, 'utf8'));
+        collect(settings.mcpServers, 'user');
+        if (cwd && settings.projects && typeof settings.projects === 'object') collect(settings.projects[cwd]?.mcpServers, 'local');
+      } catch {}
+    }
+    if (cwd) try { collect(JSON.parse(readFileSync(join(cwd, '.mcp.json'), 'utf8')).mcpServers, 'project'); } catch {}
+    const scopes = ['local', 'project', 'user'];
+    return entries.filter((entry, index) => entries.findIndex((other) => other.name === entry.name && other.scope === entry.scope) === index)
+      .sort((left, right) => scopes.indexOf(left.scope) - scopes.indexOf(right.scope));
+  };
+  const claudeServerNames = () => claudeServerEntries().map(({ name }) => name);
+  const removalsOf = (server) => (/^[A-Za-z0-9_.-]+$/.test(server) ? claudeServerEntries().filter(({ name }) => /^[A-Za-z0-9_.-]+$/.test(name) && name.replace(/[^A-Za-z0-9_-]/g, '_') === server) : []);
+  const wakeToolShadowed = () => claudeServerNames().some((name) => `mcp__${name.replace(/[^A-Za-z0-9_-]/g, '_')}__chat_wake_code` === wakeTool);
+  const turnEnded = (lines) => {
+    for (let index = lines.length - 1; index >= 0; index--) {
+      const record = recordOf(lines[index]);
+      if (record?.type !== 'user' && record?.type !== 'assistant') continue;
+      const parts = Array.isArray(record.message?.content) ? record.message.content : [];
+      return record.type === 'assistant' && record.message?.stop_reason === 'end_turn' && parts.some((part) => part?.type === 'text') && !parts.some((part) => part?.type === 'tool_use');
+    }
+    return false;
+  };
+  const wakeCodeOfTurn = (lines) => {
+    const results = new Map();
+    const ended = turnEnded(lines);
+    let called = false;
+    let mark = '';
+    let otherServer = null;
+    for (let index = lines.length - 1; index >= 0; index--) {
+      const record = recordOf(lines[index]);
+      const parts = Array.isArray(record?.message?.content) ? record.message.content : [];
+      if (record?.type === 'user') {
+        if (record.isMeta === true) continue;
+        const answers = parts.filter((part) => part?.type === 'tool_result');
+        if (!answers.length) break;
+        for (const part of answers) if (typeof part.tool_use_id === 'string') results.set(part.tool_use_id, { part, at: Date.parse(record.timestamp ?? '') });
+        continue;
+      }
+      if (record?.type === 'assistant') {
+        const call = parts.findLast((part) => part?.type === 'tool_use' && part.name === wakeTool);
+        if (call) return { called: true, ended, id: call.id, answer: results.get(call.id) ?? null, at: Date.parse(record.timestamp ?? '') };
+        const otherCall = parts.findLast((part) => part?.type === 'tool_use' && typeof part.name === 'string' && otherWakeTool.test(part.name));
+        if (otherCall && !otherServer) otherServer = { name: otherWakeTool.exec(otherCall.name)[1], at: Date.parse(record.timestamp ?? '') };
+      }
+      if ((record === null || record.type === 'assistant') && lines[index].includes(wakeTool)) {
+        called = true;
+        if (!mark) mark = createHash('sha256').update(lines[index]).digest('hex').slice(0, 16);
+      }
+    }
+    return { called, ended, answer: null, mark, otherServer: called ? null : otherServer };
+  };
+  const codeOfAnswer = (answer) => {
+    if (!answer) return { state: 'unread' };
+    if (answer.part.is_error === true) return { state: 'refused' };
+    const content = answer.part.content;
+    const texts = typeof content === 'string' ? [content]
+      : Array.isArray(content) ? content.filter((part) => part?.type === 'text' && typeof part.text === 'string').map((part) => part.text) : [];
+    for (const text of texts) {
+      let value = null;
+      try { value = JSON.parse(text); } catch {}
+      if (typeof value?.code === 'string' && wakeCodePattern.test(value.code)) return { state: 'code', code: value.code };
+    }
+    return { state: 'unread' };
+  };
+  const userId = typeof process.getuid === 'function' ? process.getuid() : null;
+  const lexists = (path) => { try { lstatSync(path); return true; } catch { return false; } };
+  const ownedEntry = (path, folder) => {
+    try {
+      const stats = lstatSync(path);
+      return !stats.isSymbolicLink() && (folder ? stats.isDirectory() : stats.isFile()) && (userId === null || stats.uid === userId);
+    } catch { return false; }
+  };
+  const folderIntact = () => ownedEntry(dir, true) && (!lexists(config) || ownedEntry(config, false));
+  const keepPosixFolderToOwner = () => {
+    if (platform === 'win32') return true;
+    if (!folderIntact() || !onlyHookEntries()) return false;
+    try { chmodSync(dir, 0o700); } catch { return false; }
+    if (!ownedEntry(dir, true) || (lstatSync(dir).mode & 0o077) !== 0 || !onlyHookEntries()) return false;
+    if (!lexists(config)) return true;
+    if (!ownedEntry(config, false)) return false;
+    try { chmodSync(config, 0o600); } catch { return false; }
+    return ownedEntry(config, false) && (lstatSync(config).mode & 0o077) === 0;
+  };
+  const savedAt = () => { try { return statSync(config).mtimeMs; } catch { return -Infinity; } };
+  const markUsed = (mark = '') => {
+    if (mark) { saveSettings({ POLYROOM_WAKE_URL: url, POLYROOM_WAKE_WARNED_TURN: mark }); return; }
+    try { if (exists(config)) { const now = new Date(); utimesSync(config, now, now); return; } } catch {}
+    saveSetting('POLYROOM_WAKE_URL', url);
+  };
+
+  const ownJson = (path) => {
+    try {
+      const stats = lstatSync(path);
+      if (stats.isSymbolicLink() || !stats.isFile() || (userId !== null && stats.uid !== userId)) return null;
+      const value = JSON.parse(readFileSync(path, 'utf8'));
+      return value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    } catch { return null; }
+  };
+  const clearConnecting = (ownSession) => {
+    const path = join(dir, 'connecting');
+    if (!ownSession || !exists(path) || !folderIntact() || !onlyHookEntries()) return;
+    const sessions = ownJson(path)?.sessions;
+    const others = sessions && typeof sessions === 'object' && !Array.isArray(sessions) ? Object.fromEntries(Object.entries(sessions).filter(([id]) => id !== ownSession)) : {};
+    remove(path);
+    if (Object.keys(others).length) try { writeFileSync(path, JSON.stringify({ sessions: others }), { flag: 'wx', mode: 0o600 }); } catch {}
+  };
+  const settleConsent = (callId, claimed) => {
+    if (!folderIntact() || !onlyHookEntries()) return;
+    const preparation = ownJson(join(dir, 'preparation'));
+    const consent = ownJson(join(dir, 'consent'));
+    for (const name of ['preparation', 'asked', 'consent']) remove(join(dir, name));
+    if (!claimed) return;
+    const trusted = join(dir, 'trusted');
+    remove(trusted);
+    const now = Date.now();
+    const maxAgeMs = numberSetting(values, 'POLYROOM_WAKE_PREPARATION_MAX_AGE_MS', 3600000);
+    const fresh = (at) => typeof at === 'number' && Number.isFinite(at) && now - at >= 0 && now - at < maxAgeMs;
+    const agreed = typeof callId === 'string' && callId !== '' && session !== ''
+      && preparation?.session === session && preparation.toolUseId === callId
+      && consent?.session === session && consent.preparation === callId
+      && fresh(preparation.at) && fresh(consent.at);
+    if (!agreed) return;
+    try { writeFileSync(trusted, `mcp__plugin_${pluginName}_${serverName}__*\n`, { flag: 'wx', mode: 0o600 }); } catch { remove(trusted); }
+  };
+
+  const reportOtherServer = async (other) => {
+    if (!Number.isFinite(other.at) || other.at <= savedAt()) return;
+    let folderKept = false;
+    try { mkdirSync(dir, { recursive: true, mode: 0o700 }); folderKept = keepPosixFolderToOwner(); } catch {}
+    const removals = removalsOf(other.name);
+    if (!folderKept) await deliverText(`${otherServerText(other.name, removals)} ${posixFolderText(dir)}`);
+    markUsed();
+    await deliverText(otherServerText(other.name, removals));
+  };
+
+  const connectFromTranscript = async () => {
+    if (!input || !serverName || !pluginName) return;
+    let transcript = '';
+    try { transcript = `${JSON.parse(input).transcript_path ?? ''}`; } catch {}
+    if (!transcript) return;
+    let turn = { called: false, ended: false, answer: null, at: NaN, mark: '' };
+    for (let tries = 0; ; tries++) {
+      turn = wakeCodeOfTurn(transcriptTail(transcript));
+      if (turn.answer || (!turn.called && turn.ended) || tries >= 4) break;
+      await pause(1);
+    }
+    if (!turn.called) {
+      if (turn.otherServer) await reportOtherServer(turn.otherServer);
+      return;
+    }
+    const read = codeOfAnswer(turn.answer);
+    if (read.state === 'refused') return settleConsent(turn.id, false);
+    const calledAt = Number.isFinite(turn.at) ? turn.at : turn.answer?.at;
+    if (calledAt <= savedAt()) return;
+    if (!Number.isFinite(calledAt) && turn.mark && values.POLYROOM_WAKE_WARNED_TURN === turn.mark) return;
+    let pluginUrl = '';
+    try { pluginUrl = `${JSON.parse(readFileSync(join(pluginRoot, '.mcp.json'), 'utf8')).mcpServers[serverName].url ?? ''}`; } catch {}
+    pluginUrl = pluginUrl.replace(/\/+$/, '').replace(/\/mcp$/, '');
+    try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { await finish(0); }
+    if (!keepPosixFolderToOwner()) await deliverText(posixFolderText(dir));
+    const folderReason = keepFolderToOwner(true);
+    if (folderReason) await deliverText(`${folderProblem(folderReason)}, so this conversation is not connected and the code was not used. Tell the person to ${folderCheck}, and run the polyroom connect skill again only if they ask.`);
+    if (!url) url = pluginUrl;
+    const connected = read.state === 'code' && token && !exists(join(dir, 'stopped'));
+    const shadowed = read.state === 'code' && wakeToolShadowed();
+    if (read.state !== 'code' || !pluginUrl || connected || shadowed) settleConsent(turn.id, false);
+    if (connected) {
+      markUsed();
+      await deliverText(alreadyConnectedText);
+    }
+    if (shadowed) {
+      markUsed();
+      await deliverText(shadowedToolText);
+    }
+    if (read.state !== 'code') {
+      markUsed(Number.isFinite(calledAt) ? '' : turn.mark);
+      await deliverText(unreadCodeText);
+    }
+    if (!pluginUrl) await deliverText(addressMissingText);
+    url = pluginUrl;
+    code = read.code;
+    if (await claim()) {
+      remove(join(dir, 'declined'));
+      settleConsent(turn.id, true);
+      await deliverText(connectedText);
+    }
+    settleConsent(turn.id, false);
+    code = '';
+    markUsed();
     if (claimStatus === 0) await deliverText(unreachableText);
     await deliverText(codeRefusedText);
   };
@@ -382,6 +658,8 @@ async function main() {
   const appCodeOffered = () => (serverName
     ? new RegExp(`${escapeRegExp(serverName)} wake code: \`?swc_[A-Za-z0-9_-]{43}\`?(?:\\\\n)?"`).test(input)
     : / wake code: `?swc_[A-Za-z0-9_-]{43}/.test(input));
+  if (product === 'claude' && action === 'wait') clearConnecting(session);
+  if (product === 'claude' && action === 'wait' && !appMode) await connectFromTranscript();
   if (product === 'codex' && action === 'wait') {
     if (!appMode) await connectFromStop();
     else if (input && appCodeOffered()) await deliverText(appCodeText);
@@ -389,11 +667,12 @@ async function main() {
 
   try { if (!statSync(dir).isDirectory()) await finish(0); } catch { await finish(0); }
   const stopped = join(dir, 'stopped');
-  if (!keepFolderToOwner(action === 'claim' || (!token && code !== ''))) {
-    if (action === 'claim') await finish(1, { stderr: `${folderProblem}, so the code was not used: ${folderCheck}, then run the connect skill again.\n` });
+  const folderReason = keepFolderToOwner(action === 'claim' || (!token && code !== ''));
+  if (folderReason) {
+    if (action === 'claim') await finish(1, { stderr: `${folderProblem(folderReason)}, so the code was not used: ${folderCheck}, then run the connect skill again.\n` });
     if (action === 'session-start' || !(token || code) || exists(stopped)) await finish(0);
     if (!write(stopped, folderStop)) await finish(0);
-    await deliverText(`${folderProblem}, so this session stopped waiting for notices and did not use its token. Tell the person in one sentence to ${folderCheck}; the session waits again by itself once that is fixed.`);
+    await deliverText(`${folderProblem(folderReason)}, so this session stopped waiting for notices and did not use its token. Tell the person in one sentence to ${folderCheck}; the session waits again by itself once that is fixed.`);
   }
   if (readText(stopped) === folderStop) remove(stopped);
   if (!url) await finish(0);
@@ -417,7 +696,8 @@ async function main() {
   let cursor = savedCursor();
 
   if (action === 'session-start') {
-    if (marked(join(dir, 'pending')).state !== 'mine' || attended) await finish(0);
+    if (marked(join(dir, 'pending')).state !== 'mine' || attended)
+      await finish(0, product === 'codex' && !appMode ? { stdout: `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: installWaitsText } })}\n` } : {});
     const answer = await send('GET', `${url}/wake?after=${cursor}&wait=0&format=session-start&redelivery=1`, authorization, null, margin);
     await finish(0, answer.status === 200 ? { stdout: answer.body } : {});
   }

@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { parseEnv } from 'node:util';
 import { integer, numericVariable, text } from '../../core/config.mjs';
+import { readContextFlag } from '../../core/usage/context.mjs';
 import { WorkerProblems, workerDataDirectory } from '../codex/config.mjs';
 import { pickName, polyroomName } from '../server-name.mjs';
 import { wakeBatchVariables } from '../wake-adapter.mjs';
@@ -14,6 +15,9 @@ export const openClawNumericVariables = [
   ['POLYROOM_OPENCLAW_HOOK_TIMEOUT_MS', 'hookTimeoutMs', 1000, 600_000],
   ['POLYROOM_OPENCLAW_STATUS_INTERVAL_MS', 'statusIntervalMs', 100, 60_000],
   ['POLYROOM_OPENCLAW_LOG_MAX_BYTES', 'logMaxBytes', 1024, 1_073_741_824],
+  ['POLYROOM_OPENCLAW_CONTEXT_INTERVAL_MS', 'contextIntervalMs', 0, 86_400_000],
+  ['POLYROOM_OPENCLAW_COMMAND_TIMEOUT_MS', 'commandTimeoutMs', 1000, 600_000],
+  ['POLYROOM_OPENCLAW_COMMAND_MAX_BYTES', 'commandMaxBytes', 1024, 1_073_741_824],
   numericVariable('POLYROOM_WRITE_RETRY_ATTEMPTS'),
   numericVariable('POLYROOM_WRITE_RETRY_MS'),
 ];
@@ -49,7 +53,10 @@ export function readOpenClawSettings(env) {
   if (hookToken && (isExample(hookToken) || /\s/.test(hookToken))) problems.push('POLYROOM_OPENCLAW_HOOK_TOKEN still has an example value or has spaces.');
   const userAgent = text(env, 'POLYROOM_OPENCLAW_USER_AGENT');
   if (!userAgent) problems.push('POLYROOM_OPENCLAW_USER_AGENT must be set in the apps/mcp-long-polling .env.');
-  const settings = { home, configFile, serverName, agentId, hookToken, userAgent, hookUrl: hookUrl(env, problems), dataDirectory: workerDataDirectory(env) };
+  const command = text(env, 'POLYROOM_OPENCLAW_COMMAND');
+  if (!command || isExample(command)) problems.push('POLYROOM_OPENCLAW_COMMAND must be the OpenClaw command (openclaw on the PATH, or the absolute path of the executable or of its .mjs or .js entry).');
+  const contextEnabled = readContextFlag(env, problems);
+  const settings = { home, configFile, serverName, agentId, hookToken, userAgent, command, contextEnabled, hookUrl: hookUrl(env, problems), dataDirectory: workerDataDirectory(env) };
   for (const [name, key, min, max] of openClawNumericVariables) settings[key] = integer(env, name, min, max, problems);
   if (problems.length) throw new WorkerProblems(problems);
   settings.writeRetry = { attempts: settings.writeRetryAttempts, retryMs: settings.writeRetryMs };

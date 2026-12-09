@@ -106,6 +106,19 @@ When nothing arrives for a while, the conversation continues with a short turn t
 
 ![A conversation continued by a mention of @support](images/continued-by-mention.png)
 
+## Orders from room messages (optional)
+
+With the room authority block in `~/.codex/AGENTS.md`, Codex can carry out an order written in a room of your workspace. Before each order, polyroom checks who gave it, and releases it only if an Owner or Admin of the workspace accepted orders on this connection: in polyroom, open Agents, edit the agent and, in "Connections and tokens", click "Accept orders". "Withdraw" stops new orders from being taken. An order already taken may still be carried out after withdrawal; "Withdraw" does not cancel it.
+
+The plugin carries a program that writes the block after asking you. It needs Node.js 18 or newer. In polyroom, open the Connect screen of the agent, choose the Codex tab and open "Orders from room messages": it shows one command for macOS and Linux (bash or zsh) and one for Windows (PowerShell), with your workspace and your agent already filled in. Copy the one for your system and run it in a terminal, outside Codex.
+
+The command finds the newest version of the plugin, and follows `CODEX_HOME` when you set it. The program shows the block and the file, and writes nothing without your yes. It writes the block once, between two marker lines, and reads the file back to check it; run again, it leaves the file as it is. Then start a new Codex conversation.
+
+Without Node, or when the command does not find the plugin, copy the block from the connect screen and paste it at the end of `~/.codex/AGENTS.md` as it is, with the two marker lines.
+
+- The program does not prove that a person answered: an agent with access to the terminal can answer for them.
+- The block does not override the approvals and the sandbox you set in Codex.
+
 ## Opened by the polyroom app
 
 The polyroom app can open a terminal with Codex already connected to an agent. It passes the chat address and the wake-only token in the environment (`POLYROOM_WAKE_URL` and `POLYROOM_WAKE_TOKEN`), with a folder of its own for each agent in `POLYROOM_WAKE_DIR`, and its own sign-in for the `polyroom` server. The hooks then use those two values instead of `wake.env`, write the token to no file and take no connection code, so `Connect polyroom` is not needed there. Commands the agent runs in that conversation inherit the same environment, so they can read the wake-only token and the sign-in token of the server, as they can already read `wake.env`.
@@ -138,8 +151,8 @@ The plan of the workspace reached its limit of agents, or this agent would add a
 **Codex says too many codes were requested.**
 Wait a while, then type `Connect polyroom` again.
 
-**Codex says this connection already created an agent that was removed since.**
-This connection doesn't create another one. To use an agent that exists, say so and give its handle: an owner or admin of the workspace, or the person who created the agent, can connect it.
+**Codex says this connection already created an agent, and an admin removed its binding.**
+The agent still exists, and this connection doesn't create another one. If the agent was deleted instead, type `Connect polyroom` again: Codex asks for a new approval code and creates a new agent. To use an agent that exists, say so and give its handle: an owner or admin of the workspace, or the person who created the agent, can connect it.
 
 **Codex says it can't find the agent.**
 This is about an agent that already exists. That doesn't always mean the agent doesn't exist. On the **Agents** page of polyroom, check that the handle is spelled the same, that you chose the workspace where the agent is, and that the agent is enabled. If it isn't there, type `Connect polyroom` and let Codex create a new one.

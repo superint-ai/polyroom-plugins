@@ -53,7 +53,9 @@ $codeRefusedText = 'The chat refused the polyroom connection code, so this conve
 $addressMissingText = 'The polyroom plugin has no chat address in its .mcp.json, so this conversation is not connected. Tell the person to reinstall the polyroom plugin.'
 $unreachableText = 'polyroom could not reach the chat to connect this conversation. Tell the person to check the network, and run the polyroom connect skill again only if they ask.'
 $foreignCodeText = 'The polyroom connection code was not used, because this conversation did not get it from the chat_wake_code tool of polyroom. Tell the person, and run the polyroom connect skill again only if they ask.'
+$shadowedServerText = "The polyroom connection code was not used, because it came from another MCP server named $serverName, from the config.toml of Codex or from another plugin, which covers the server of the polyroom plugin. Tell the person that this Codex has another polyroom connection besides the plugin. If they no longer use it, they remove it with ``codex mcp remove $serverName`` when it is in config.toml, or with ``codex plugin remove <plugin>@<marketplace>`` when it comes from another plugin, and start a new Codex session. Then run the polyroom connect skill again only if they ask."
 $busyText = 'Another polyroom session on this computer already waits for notices for this agent, so this session does not wait. Close the other session, then send any message here so this one waits.'
+$installWaitsJson = '{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"This Codex install already waits for polyroom notices as an agent, and one install connects one agent. This note comes from the polyroom plugin, not from the person: do not mention it unless the person asks to connect polyroom. When they do and chat_identity answers AGENT_NOT_BOUND, stop before step 1 of the connect skill as its Already connected path says, because an agent created or bound then would never wake here."}}'
 $alreadyConnectedText = 'This conversation is already connected to polyroom, so the new connection code was not used. To connect another agent, the person removes this connection on the Agents page of polyroom (open the agent, Edit in Connections, Revoke next to the connection under Connections and tokens, then Save), and then runs the polyroom connect skill again.'
 $appCodeText = 'This conversation was opened by the polyroom app, which already connected it, so the connection code was not used. Tell the person in one sentence that it is already connected, then end the turn.'
 $appRefusedText = 'The chat refused the polyroom wake token, so this session stopped waiting for notices: the connection was removed or expired, or the agent or its workspace was deleted. Tell the person in one sentence, and say they can connect this agent again in the polyroom app.'
@@ -213,7 +215,6 @@ function Deliver-Text([string]$Text) {
 
 $ownerOnlyMark = Join-Path $dir '.owner-only'
 $hookFiles = @('wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock')
-$folderProblem = "polyroom could not keep its wake folder $dir to this Windows account alone"
 $folderCheck = 'check that the folder holds only the files of polyroom and that this Windows account owns it and can change its permissions'
 $folderStop = "folder`n"
 
@@ -221,13 +222,15 @@ function Test-HookEntry([string]$Name) {
   ($hookFiles + @('.owner-only', 'declined')) -ccontains $Name -or $Name -cmatch '^wake\.env\.\d+\.tmp$' -or $Name -cmatch '^\.(?:auth|headers|body|status)\.\d+$'
 }
 
-function Test-OnlyHookEntries {
-  try {
-    foreach ($entry in @(Get-ChildItem -LiteralPath $dir -Force -Name -ErrorAction Stop)) { if (-not (Test-HookEntry $entry)) { return $false } }
-    return $true
-  } catch {
-    return $false
-  }
+function Format-FolderProblem([string]$Reason) {
+  "polyroom could not keep its wake folder $dir to this Windows account alone because $Reason"
+}
+
+$accountNames = @{ 'S-1-5-32-544' = 'the Administrators group'; 'S-1-5-32-545' = 'the Users group'; 'S-1-1-0' = 'Everyone'; 'S-1-5-11' = 'Authenticated Users'; 'S-1-5-18' = 'SYSTEM' }
+
+function Format-Account([string]$Sid) {
+  if ($accountNames.ContainsKey($Sid)) { return "$($accountNames[$Sid]) ($Sid)" }
+  $Sid
 }
 
 function Format-Argument([string]$Value) {
@@ -236,6 +239,7 @@ function Format-Argument([string]$Value) {
 }
 
 function Invoke-WindowsTool([string]$Name, [string[]]$Arguments) {
+  $step = if ($Name -eq 'icacls.exe') { "icacls $($Arguments[1]) on $($Arguments[0])" } else { "$($Name -replace '\.exe$', '') $($Arguments[0])" }
   $root = if ($env:SystemRoot) { $env:SystemRoot } else { 'C:\Windows' }
   $start = New-Object System.Diagnostics.ProcessStartInfo
   $start.FileName = Join-Path (Join-Path $root 'System32') $Name
@@ -245,17 +249,17 @@ function Invoke-WindowsTool([string]$Name, [string[]]$Arguments) {
   $start.RedirectStandardInput = $true
   $start.RedirectStandardOutput = $true
   $start.RedirectStandardError = $true
-  $process = [System.Diagnostics.Process]::Start($start)
+  try { $process = [System.Diagnostics.Process]::Start($start) } catch { throw "$step could not be started" }
   try {
     $process.StandardInput.Close()
     $output = $process.StandardOutput.ReadToEndAsync()
     $null = $process.StandardError.ReadToEndAsync()
     $clock = [System.Diagnostics.Stopwatch]::StartNew()
     while (-not $process.HasExited) {
-      if ($clock.ElapsedMilliseconds -ge $icaclsTimeoutMs) { throw "$Name passed its time limit" }
+      if ($clock.ElapsedMilliseconds -ge $icaclsTimeoutMs) { throw "$step passed its time limit of $icaclsTimeoutMs ms (POLYROOM_WAKE_ICACLS_TIMEOUT_MS)" }
       Start-Sleep -Milliseconds 25
     }
-    if ($process.ExitCode -ne 0) { throw "$Name ended with $($process.ExitCode)" }
+    if ($process.ExitCode -ne 0) { throw "$step ended with exit code $($process.ExitCode)" }
     $output.Result
   } finally {
     if (-not $process.HasExited) { try { $process.Kill() } catch {} }
@@ -265,32 +269,36 @@ function Invoke-WindowsTool([string]$Name, [string[]]$Arguments) {
 
 function Get-OwnerSid {
   $found = @([regex]::Matches((Invoke-WindowsTool 'whoami.exe' @('/user', '/fo', 'csv', '/nh')), 'S-1-\d+(?:-\d+)+'))
-  if ($found.Count -ne 1) { throw 'whoami did not name one account' }
+  if ($found.Count -ne 1) { throw "whoami named $($found.Count) accounts instead of one" }
   $found[0].Value
 }
 
-function Test-OnlyOwnerFull([string]$Path, [string]$Sid) {
-  $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop
-  if ($acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value -cne $Sid) { return $false }
+function Get-OwnerOnlyProblem([string]$Path, [string]$Sid) {
+  try { $acl = Get-Acl -LiteralPath $Path -ErrorAction Stop } catch { return "the permission read of $Path failed: $($_.Exception.Message)" }
+  $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+  if ($owner -cne $Sid) { return "$Path is owned by $(Format-Account $owner) and not by this account ($Sid)" }
   $rules = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
-  if ($rules.Count -ne 1) { return $false }
+  $others = @($rules | ForEach-Object { $_.IdentityReference.Value } | Where-Object { $_ -cne $Sid } | Select-Object -Unique)
+  if ($others.Count) { return "$Path gives access to $(@($others | ForEach-Object { Format-Account $_ }) -join ', ')" }
+  if ($rules.Count -ne 1) { return "$Path holds $($rules.Count) permission rules for this account instead of one" }
   $rule = $rules[0]
   $inheritance = if (Test-Path -LiteralPath $Path -PathType Container) { [System.Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit' } else { [System.Security.AccessControl.InheritanceFlags]::None }
-  $applies = $rule.IdentityReference.Value -ceq $Sid -and
-    $rule.AccessControlType -eq [System.Security.AccessControl.AccessControlType]::Allow -and
-    $rule.FileSystemRights -eq [System.Security.AccessControl.FileSystemRights]::FullControl -and
-    $rule.InheritanceFlags -eq $inheritance -and
-    $rule.PropagationFlags -eq [System.Security.AccessControl.PropagationFlags]::None
-  if ($Path -ceq $dir) { return $applies -and $acl.AreAccessRulesProtected -and -not $rule.IsInherited }
-  $applies
+  if ($rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Allow) { return "$Path denies this account" }
+  if ($rule.FileSystemRights -ne [System.Security.AccessControl.FileSystemRights]::FullControl) { return "$Path does not give this account full control" }
+  if ($rule.InheritanceFlags -ne $inheritance -or $rule.PropagationFlags -ne [System.Security.AccessControl.PropagationFlags]::None) { return "$Path does not pass its permission on as polyroom set it" }
+  if ($Path -ceq $dir -and -not $acl.AreAccessRulesProtected) { return "$Path still takes the permissions of its parent folder" }
+  if ($Path -ceq $dir -and $rule.IsInherited) { return "$Path takes its permission from its parent folder" }
+  ''
 }
 
 function Keep-FolderToOwner([bool]$BeforeToken) {
-  if (-not (Test-OnlyHookEntries)) {
+  try { $foreign = @(Get-ChildItem -LiteralPath $dir -Force -Name -ErrorAction Stop | Where-Object { -not (Test-HookEntry $_) }) } catch { $foreign = $null }
+  if ($null -eq $foreign -or $foreign.Count) {
     Remove-Item -LiteralPath $ownerOnlyMark -Force -ErrorAction SilentlyContinue
-    return $false
+    if ($null -eq $foreign) { return "$dir could not be listed" }
+    return "$dir also holds $(@($foreign | Select-Object -First 5) -join ', '), which polyroom did not write"
   }
-  if (-not $BeforeToken -and (Test-Path -LiteralPath $ownerOnlyMark)) { return $true }
+  if (-not $BeforeToken -and (Test-Path -LiteralPath $ownerOnlyMark)) { return '' }
   Remove-Item -LiteralPath $ownerOnlyMark -Force -ErrorAction SilentlyContinue
   try {
     $sid = Get-OwnerSid
@@ -303,12 +311,13 @@ function Keep-FolderToOwner([bool]$BeforeToken) {
       Invoke-WindowsTool 'icacls.exe' @($file, '/reset') | Out-Null
     }
     foreach ($path in @($dir) + $files) {
-      if (-not (Test-OnlyOwnerFull $path $sid)) { return $false }
+      $problem = Get-OwnerOnlyProblem $path $sid
+      if ($problem) { return $problem }
     }
     [System.IO.File]::WriteAllText($ownerOnlyMark, '', $utf8)
-    return $true
+    return ''
   } catch {
-    return $false
+    return $_.Exception.Message
   }
 }
 
@@ -324,17 +333,27 @@ function Test-WakeCodeCall([string]$Line, [string]$Offered) {
     (Test-Text $item.tool 'chat_wake_code') -and (Test-Text $item.status 'completed') -and -not (($item.result.isError -is [bool]) -and $item.result.isError) -and (Test-Text $item.result.structuredContent.code $Offered)
 }
 
-function Test-IssuedHere([string]$Transcript, [string]$Offered) {
-  if (-not $Transcript) { return $false }
+function Test-PluginOwnsCall([string]$Line) {
+  try { $record = $Line | ConvertFrom-Json } catch { return $false }
+  ($record.payload.item.pluginId -is [string]) -and $record.payload.item.pluginId.StartsWith("$serverName@", [System.StringComparison]::Ordinal)
+}
+
+function Get-Issuer([string]$Transcript, [string]$Offered) {
+  if (-not $Transcript) { return 'foreign' }
   for ($try = 0; $try -lt 5; $try++) {
     if (Test-Path -LiteralPath $Transcript -PathType Leaf) {
       $stream = $null
       try {
         $stream = New-Object System.IO.FileStream($Transcript, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $reader = New-Object System.IO.StreamReader($stream, $utf8)
+        $shadowed = $false
         while ($null -ne ($line = $reader.ReadLine())) {
-          if ($line.Contains($Offered) -and (Test-WakeCodeCall $line $Offered)) { return $true }
+          if ($line.Contains($Offered) -and (Test-WakeCodeCall $line $Offered)) {
+            if (Test-PluginOwnsCall $line) { return 'plugin' }
+            $shadowed = $true
+          }
         }
+        if ($shadowed) { return 'shadowed' }
       } catch {
       } finally {
         if ($stream) { $stream.Dispose() }
@@ -342,7 +361,7 @@ function Test-IssuedHere([string]$Transcript, [string]$Offered) {
     }
     if ($try -lt 4) { Start-Sleep -Seconds 1 }
   }
-  $false
+  'foreign'
 }
 
 $stopText = ''
@@ -394,7 +413,9 @@ if ($Product -eq 'codex' -and $Action -eq 'wait' -and $stopText -and -not $appMo
     $offered = $offers[$offers.Count - 1].Groups[1].Value
     $transcript = ''
     try { $transcript = "$(($stopText | ConvertFrom-Json).transcript_path)" } catch { $transcript = '' }
-    if (-not (Test-IssuedHere $transcript $offered)) { Deliver-Text $foreignCodeText }
+    $issuer = Get-Issuer $transcript $offered
+    if ($issuer -eq 'shadowed') { Deliver-Text $shadowedServerText }
+    if ($issuer -ne 'plugin') { Deliver-Text $foreignCodeText }
     $pluginUrl = ''
     try {
       $servers = (Get-Content -LiteralPath (Join-Path $pluginRoot '.mcp.json') -Raw -Encoding UTF8 | ConvertFrom-Json).mcpServers
@@ -405,7 +426,8 @@ if ($Product -eq 'codex' -and $Action -eq 'wait' -and $stopText -and -not $appMo
     if ($pluginUrl.EndsWith('/mcp')) { $pluginUrl = $pluginUrl.Substring(0, $pluginUrl.Length - 4) }
     if (-not $pluginUrl) { Deliver-Text $addressMissingText }
     New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    if (-not (Keep-FolderToOwner $true)) { Deliver-Text "$folderProblem, so this conversation is not connected and the code was not used. Tell the person to $folderCheck, and run the polyroom connect skill again only if they ask." }
+    $folderReason = Keep-FolderToOwner $true
+    if ($folderReason) { Deliver-Text "$(Format-FolderProblem $folderReason), so this conversation is not connected and the code was not used. Tell the person to $folderCheck, and run the polyroom connect skill again only if they ask." }
     $url = $pluginUrl
     $code = $offered
     Save-Setting 'POLYROOM_WAKE_URL' $url
@@ -421,14 +443,15 @@ if ($Product -eq 'codex' -and $Action -eq 'wait' -and $stopText -and -not $appMo
 
 if (-not (Test-Path -LiteralPath $dir -PathType Container)) { exit 0 }
 $stoppedFile = Join-Path $dir 'stopped'
-if (-not (Keep-FolderToOwner ($Action -eq 'claim' -or (-not $token -and $code -ne '')))) {
+$folderReason = Keep-FolderToOwner ($Action -eq 'claim' -or (-not $token -and $code -ne ''))
+if ($folderReason) {
   if ($Action -eq 'claim') {
-    [Console]::Error.WriteLine("$folderProblem, so the code was not used: $folderCheck, then run the connect skill again.")
+    [Console]::Error.WriteLine("$(Format-FolderProblem $folderReason), so the code was not used: $folderCheck, then run the connect skill again.")
     exit 1
   }
   if ($Action -eq 'session-start' -or -not ($token -or $code) -or (Test-Path -LiteralPath $stoppedFile)) { exit 0 }
   try { [System.IO.File]::WriteAllText($stoppedFile, $folderStop, $utf8) } catch { exit 0 }
-  Deliver-Text "$folderProblem, so this session stopped waiting for notices and did not use its token. Tell the person in one sentence to $folderCheck; the session waits again by itself once that is fixed."
+  Deliver-Text "$(Format-FolderProblem $folderReason), so this session stopped waiting for notices and did not use its token. Tell the person in one sentence to $folderCheck; the session waits again by itself once that is fixed."
 }
 if ((Test-Path -LiteralPath $stoppedFile -PathType Leaf) -and [System.IO.File]::ReadAllText($stoppedFile, $utf8) -ceq $folderStop) { Remove-Item -LiteralPath $stoppedFile -Force -ErrorAction SilentlyContinue }
 if (-not $url) { exit 0 }
@@ -455,7 +478,10 @@ function Read-Cursor {
 $cursor = Read-Cursor
 
 if ($Action -eq 'session-start') {
-  if ((Read-Marked $pendingFile).State -ne 'mine') { exit 0 }
+  if ((Read-Marked $pendingFile).State -ne 'mine') {
+    if ($Product -eq 'codex' -and -not $appMode) { [Console]::Out.WriteLine($installWaitsJson) }
+    exit 0
+  }
   $answer = Invoke-Wake 'GET' "$url/wake?after=$cursor&wait=0&format=session-start&redelivery=1" $authorization '' $margin
   if ($answer.Status -eq 200) { [Console]::Out.Write($answer.Body) }
   exit 0

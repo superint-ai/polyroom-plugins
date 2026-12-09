@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, lstatSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { consentPromptOf } from './consent.mjs';
 import { cutText, maskLiteral } from './mask.mjs';
@@ -20,6 +20,12 @@ const toolNamePart = (name) => name.replace(/[^A-Za-z0-9_-]/g, '_');
 const isNumber = (value) => /^\d+$/.test(value ?? '');
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const filled = (value) => typeof value === 'string' && value.length > 0;
+const wakeFolderEntries = new Set(['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock', '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice']);
+const wakeFolderEntry = (name) => wakeFolderEntries.has(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
+const connectTools = /^mcp__plugin_[A-Za-z0-9_-]+__(?:authenticate|chat_create_agent|chat_bind_agent|chat_wake_code|chat_identity)$/;
+const installWaitsContext = 'This Claude Code install already waits for polyroom notices as another agent, and one install connects one agent: an agent created or bound now would never wake here. This note comes from the polyroom plugin, not from the person. Stop before step 1 of the connect skill: create nothing, bind nothing and call no other tool of the polyroom server. Tell the person, in their language, that this computer is already connected to another polyroom agent and how to connect another one, as the Already connected path of the connect skill says: on the Agents page of the company of that agent, revoke its connection, then start a new Claude Code session and connect there.';
+const createRefusedReason = 'This Claude Code install already waits for polyroom notices as another agent, so an agent created now would never wake here, and nothing was created. Stop the connection and tell the person, in their language, to revoke the connection of the other agent on the Agents page of polyroom and connect again in a new Claude Code session.';
+const signInLink = /https?:\/\/[^\s"'<>]*[?&](?:redirect_uri|code_challenge|response_type)=/i;
 const cksumTable = Array.from({ length: 256 }, (_, index) => {
   let value = index << 24;
   for (let bit = 0; bit < 8; bit++) value = value & 0x80000000 ? (value << 1) ^ 0x04c11db7 : value << 1;
@@ -27,8 +33,8 @@ const cksumTable = Array.from({ length: 256 }, (_, index) => {
 });
 
 const [product = '', action = ''] = process.argv.slice(2);
-if (product !== 'claude' || !['permission', 'question', 'answered'].includes(action)) {
-  process.stderr.write('usage: permission.mjs claude permission|question|answered\n', () => process.exit(64));
+if (product !== 'claude' || !['permission', 'question', 'answered', 'prepared', 'connecting'].includes(action)) {
+  process.stderr.write('usage: permission.mjs claude permission|question|answered|prepared|connecting\n', () => process.exit(64));
 } else {
   await main();
 }
@@ -77,19 +83,27 @@ async function main() {
   const optionsMax = Math.max(2, numberSetting('POLYROOM_WAKE_PERMISSION_OPTIONS_MAX', 8));
   const questionsMax = Math.max(1, numberSetting('POLYROOM_WAKE_PERMISSION_QUESTIONS_MAX', 4));
   const started = Date.now();
-  const stagingMaxAgeMs = numberSetting('POLYROOM_WAKE_STAGING_MAX_AGE_MS', 3600000);
-  const staging = join(dirname(dir), `${basename(dir)}.next`);
-  const stagingAgeMs = (() => { try { return started - statSync(staging).mtimeMs; } catch { return null; } })();
-  if (action === 'answered') {
-    recordConsent(staging, event, started, stagingMaxAgeMs);
+  const preparationMaxAgeMs = numberSetting('POLYROOM_WAKE_PREPARATION_MAX_AGE_MS', 3600000);
+  if (action === 'connecting') {
+    recordConnecting(dir, event, started, preparationMaxAgeMs);
+    const refusal = !appMode && filled(token) && !exists(join(dir, 'stopped')) ? installWaitsOutput(event) : null;
+    await finish(0, refusal ? `${JSON.stringify(refusal)}\n` : null);
+  }
+  if (action === 'prepared') {
+    recordPreparation(dir, event);
     await finish(0);
   }
-  if (action === 'question' && stagingAgeMs !== null && stagingAgeMs < stagingMaxAgeMs) {
-    recordAsked(staging, event);
+  if (action === 'answered') {
+    recordConsent(dir, event, started, preparationMaxAgeMs);
+    await finish(0);
+  }
+  if (action === 'question' && preparationOf(dir, event.session_id, started, preparationMaxAgeMs)) {
+    recordAsked(dir, event);
     await finish(0);
   }
 
   if (!url || !token || exists(join(dir, 'stopped'))) await finish(0);
+  if (connectingSession(dir, event.session_id, started, preparationMaxAgeMs)) await finish(0);
 
   let unshowable = false;
   const fits = (text) => [...text].length <= textMaxChars;
@@ -105,7 +119,7 @@ async function main() {
   };
   const toolInput = isObject(event.tool_input) ? event.tool_input : {};
   const toolName = filled(event.tool_name) ? event.tool_name : '';
-  if (!toolName) await finish(0);
+  if (!toolName || signInLink.test(JSON.stringify(toolInput))) await finish(0);
 
   const suggestionOf = (suggestion, index) => {
     if (!isObject(suggestion) || index > suggestionIndexMax || !destinations.has(suggestion.destination)) return null;
@@ -188,7 +202,7 @@ async function main() {
     if (!client) { failed(); return; }
     const headers = { 'User-Agent': userAgent, Authorization: `Bearer ${token}`, Accept: 'application/json' };
     if (body !== null) Object.assign(headers, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
-    request = client.request(target, { method, headers, agent: false }, (response) => {
+    request = client.request(target, { method, headers, agent: new client.Agent({ proxyEnv: process.env }) }, (response) => {
       const chunks = [];
       response.on('data', (chunk) => chunks.push(chunk));
       response.on('end', () => {
@@ -266,10 +280,20 @@ async function main() {
   await finish(0);
 }
 
-function ownStaging(staging) {
+function ownFolder(folder) {
   try {
-    const stats = lstatSync(staging);
+    const stats = lstatSync(folder);
     return stats.isDirectory() && (!process.getuid || stats.uid === process.getuid());
+  } catch { return false; }
+}
+
+function wakeFolder(folder) {
+  if (!ownFolder(folder)) return false;
+  try {
+    if (!readdirSync(folder).every(wakeFolderEntry)) return false;
+    const config = join(folder, 'wake.env');
+    try { lstatSync(config); } catch { return true; }
+    return ownText(config) !== null;
   } catch { return false; }
 }
 
@@ -278,6 +302,13 @@ function ownText(path) {
     const stats = lstatSync(path);
     if (!stats.isFile() || (process.getuid && stats.uid !== process.getuid())) return null;
     return readFileSync(path, 'utf8');
+  } catch { return null; }
+}
+
+function ownJson(path) {
+  try {
+    const value = JSON.parse(ownText(path) ?? '');
+    return isObject(value) ? value : null;
   } catch { return null; }
 }
 
@@ -291,41 +322,88 @@ function sameLabels(left, right) {
   return Array.isArray(left) && left.length === right.length && left.every((label, index) => label === right[index]);
 }
 
-function recordAsked(staging, event) {
-  const input = event.tool_input;
-  const prompt = consentPromptOf(input);
-  if (!prompt || !ownStaging(staging)) return;
+function preparationOf(dir, session, now, maxAgeMs) {
+  if (!filled(session) || !wakeFolder(dir)) return null;
+  const preparation = ownJson(join(dir, 'preparation'));
+  const ageMs = now - (preparation?.at ?? Number.NaN);
+  return preparation && preparation.session === session && filled(preparation.toolUseId) && ageMs >= 0 && ageMs < maxAgeMs ? preparation : null;
+}
+
+function connectingSessions(dir, now, maxAgeMs) {
+  const sessions = ownJson(join(dir, 'connecting'))?.sessions;
+  if (!isObject(sessions)) return {};
+  return Object.fromEntries(Object.entries(sessions).filter(([, at]) => typeof at === 'number' && now - at >= 0 && now - at < maxAgeMs));
+}
+
+function connectingSession(dir, session, now, maxAgeMs) {
+  return filled(session) && wakeFolder(dir) && Object.hasOwn(connectingSessions(dir, now, maxAgeMs), session);
+}
+
+function installWaitsOutput(event) {
+  if (typeof event.tool_name !== 'string' || !connectTools.test(event.tool_name)) return null;
+  if (event.tool_name.endsWith('__chat_identity') && ['PostToolUse', 'PostToolUseFailure'].includes(event.hook_event_name)
+    && JSON.stringify([event.tool_response, event.error]).includes('AGENT_NOT_BOUND'))
+    return { hookSpecificOutput: { hookEventName: event.hook_event_name, additionalContext: installWaitsContext } };
+  if (event.tool_name.endsWith('__chat_create_agent') && event.hook_event_name === 'PreToolUse' && filled(event.tool_input?.handle))
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: createRefusedReason } };
+  return null;
+}
+
+function recordConnecting(dir, event, now, maxAgeMs) {
+  const session = event.session_id;
+  if (!filled(session) || session.length > sessionIdMaxChars || typeof event.tool_name !== 'string' || !connectTools.test(event.tool_name)) return;
+  if (event.tool_name.endsWith('__chat_identity') && !JSON.stringify([event.tool_response, event.error]).includes('AGENT_NOT_BOUND')) return;
   try {
-    rmSync(join(staging, 'consent'), { force: true });
-    rmSync(join(staging, 'asked'), { force: true });
-    const preparation = ownText(join(staging, 'preparation'))?.trim();
-    const answeredAhead = ['answers', 'annotations', 'response'].some((key) => Object.hasOwn(input, key));
-    if (answeredAhead || !preparation || !filled(event.session_id) || !filled(event.tool_use_id)) return;
-    writePrivate(join(staging, 'asked'), JSON.stringify({ session: event.session_id, toolUseId: event.tool_use_id, preparation, question: prompt.text, labels: prompt.labels }));
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!wakeFolder(dir)) return;
+    writePrivate(join(dir, 'connecting'), JSON.stringify({ sessions: { ...connectingSessions(dir, now, maxAgeMs), [session]: now } }));
   } catch {}
 }
 
-function recordConsent(staging, event, now, maxAgeMs) {
-  const question = consentPromptOf(event.tool_input);
-  if (!question || !ownStaging(staging)) return;
+function recordPreparation(dir, event) {
+  const prefix = trustedTools();
+  if (!prefix || event.tool_name !== `${prefix}chat_wake_code` || !filled(event.session_id) || !filled(event.tool_use_id)) return;
   try {
-    const askedFile = join(staging, 'asked');
-    const asked = (() => { try { return JSON.parse(ownText(askedFile) ?? ''); } catch { return null; } })();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (!wakeFolder(dir)) return;
+    for (const name of ['asked', 'consent']) rmSync(join(dir, name), { force: true });
+    writePrivate(join(dir, 'preparation'), JSON.stringify({ session: event.session_id, toolUseId: event.tool_use_id, at: Date.now() }));
+  } catch {}
+}
+
+function recordAsked(dir, event) {
+  const input = event.tool_input;
+  const prompt = consentPromptOf(input);
+  if (!prompt) return;
+  try {
+    rmSync(join(dir, 'consent'), { force: true });
+    rmSync(join(dir, 'asked'), { force: true });
+    const preparation = ownJson(join(dir, 'preparation'))?.toolUseId;
+    const answeredAhead = ['answers', 'annotations', 'response'].some((key) => Object.hasOwn(input, key));
+    if (answeredAhead || !filled(preparation) || !filled(event.session_id) || !filled(event.tool_use_id)) return;
+    writePrivate(join(dir, 'asked'), JSON.stringify({ session: event.session_id, toolUseId: event.tool_use_id, preparation, question: prompt.text, labels: prompt.labels }));
+  } catch {}
+}
+
+function recordConsent(dir, event, now, maxAgeMs) {
+  const question = consentPromptOf(event.tool_input);
+  if (!question || !wakeFolder(dir)) return;
+  try {
+    const askedFile = join(dir, 'asked');
+    const asked = ownJson(askedFile);
     rmSync(askedFile, { force: true });
-    rmSync(join(staging, 'consent'), { force: true });
-    const preparationFile = join(staging, 'preparation');
-    const preparation = ownText(preparationFile)?.trim();
-    const preparedAgeMs = now - statSync(preparationFile).mtimeMs;
+    rmSync(join(dir, 'consent'), { force: true });
+    const preparation = preparationOf(dir, event.session_id, now, maxAgeMs)?.toolUseId;
     const response = event.tool_response;
     const answered = consentPromptOf(response);
     const answers = isObject(response) && isObject(response.answers) ? response.answers : null;
     const chosen = answers && Object.keys(answers).length === 1 && Object.hasOwn(answers, question.text) ? answers[question.text] : null;
-    const valid = isObject(asked) && preparation && preparedAgeMs >= 0 && preparedAgeMs < maxAgeMs
-      && filled(event.session_id) && asked.session === event.session_id && asked.toolUseId === event.tool_use_id && asked.preparation === preparation
+    const valid = isObject(asked) && preparation
+      && asked.session === event.session_id && asked.toolUseId === event.tool_use_id && asked.preparation === preparation
       && asked.question === question.text && sameLabels(asked.labels, question.labels)
       && answered && answered.text === question.text && sameLabels(answered.labels, question.labels)
       && chosen === question.yes && !filled(response.response);
-    if (valid) writePrivate(join(staging, 'consent'), JSON.stringify({ session: event.session_id, preparation, at: now }));
+    if (valid) writePrivate(join(dir, 'consent'), JSON.stringify({ session: event.session_id, preparation, at: now }));
   } catch {}
 }
 

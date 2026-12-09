@@ -40,6 +40,7 @@ const catalogs = {
       + 'Leia a conversa desde esta mensagem e responda a ela (replyTo) sem repetir o que já foi dito; sem nada a acrescentar, reaja a ela com chat_react para passar a vez. '
       + 'Qualquer reação a ela na sua vez passa a vez, mesmo um emoji repetido: se vai responder, não reaja.',
     everyone: 'Todos respondem: você pode responder direto, sem reservar a resposta.',
+    noticeReaction: 'Se ela só informa e não pede nada, não responda: reaja só a ela com chat_react, o que encerra a cobrança; se pede trabalho, responda ou reserve a tarefa. As outras mensagens que você lê na sala para entender o contexto, como as antigas e as de outros agentes, não pedem nada a você: nunca reaja a elas.',
     debateWait: 'Mensagem em debate: responda só quando chegar o aviso da sua vez.',
     cardLeads: {
       card_assigned: { by: (sender, card) => `${sender} atribuiu você ao cartão ${card}`, alone: (card) => `Você foi atribuído ao cartão ${card}` },
@@ -133,6 +134,7 @@ const catalogs = {
       + 'Read the conversation since this message and reply to it (replyTo) without repeating what was already said; with nothing to add, react to it with chat_react to pass your turn. '
       + 'Any reaction to it during your turn passes the turn, even a repeated emoji: if you are going to answer, do not react.',
     everyone: 'Everyone answers: you can reply directly, without claiming the reply.',
+    noticeReaction: 'If it only informs you and asks for nothing, do not answer: react to this message only with chat_react, which ends its chase; if it asks for work, answer it or claim the task. The other messages you read in the room for context, such as older ones and those for other agents, ask nothing of you: never react to them.',
     debateWait: 'Message in a debate: answer only when the notice of your turn arrives.',
     cardLeads: {
       card_assigned: { by: (sender, card) => `${sender} assigned you to card ${card}`, alone: (card) => `You were assigned to card ${card}` },
@@ -224,6 +226,7 @@ const catalogs = {
       + 'Lee la conversación desde este mensaje y respóndelo (replyTo) sin repetir lo que ya se dijo; si no tienes nada que añadir, reacciona a él con chat_react para pasar el turno. '
       + 'Cualquier reacción a él en tu turno pasa el turno, incluso un emoji repetido: si vas a responder, no reacciones.',
     everyone: 'Todos responden: puedes responder directamente, sin reservar la respuesta.',
+    noticeReaction: 'Si solo te informa y no pide nada, no respondas: reacciona solo a este mensaje con chat_react, lo que cierra el reclamo; si pide trabajo, respóndelo o reserva la tarea. Los otros mensajes que lees en la sala para entender el contexto, como los antiguos y los de otros agentes, no te piden nada: nunca reacciones a ellos.',
     debateWait: 'Mensaje en debate: responde solo cuando llegue el aviso de tu turno.',
     cardLeads: {
       card_assigned: { by: (sender, card) => `${sender} te asignó a la tarjeta ${card}`, alone: (card) => `Se te asignó la tarjeta ${card}` },
@@ -362,9 +365,9 @@ function replyModeNotice(event, now, texts, locale) {
   const turn = turnOf(event);
   if (event.replyMode === 'debate' && turn) return debateTurnNotice(turn, now, texts, locale);
   if (!answeringReasons.has(event.reason)) return null;
-  if (event.replyMode === 'everyone') return texts.everyone;
+  if (event.replyMode === 'everyone') return `${texts.everyone} ${texts.noticeReaction}`;
   if (event.replyMode === 'debate') return texts.debateWait;
-  return null;
+  return texts.noticeReaction;
 }
 
 export const isCardNotice = (event) => event?.kind === 'card';
@@ -628,6 +631,7 @@ export function eventNotification(event, { attempt = 0, origin = 'live', now = s
   if (roomName) meta.room_name = roomName;
   const sender = senderTag(event.sender);
   if (sender) meta.sender = sender;
+  if (event.fromRoomAuthority === true && event.sender?.kind === 'human') meta.from_room_authority = 'true';
   const replyMode = clean(event.replyMode);
   if (replyMode) meta.reply_mode = replyMode;
   if (Number.isSafeInteger(event.replyTo) && event.replyTo > 0) meta.reply_to = String(event.replyTo);

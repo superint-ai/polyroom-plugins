@@ -39,6 +39,18 @@
         ]
       }
     ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/sign-in-return.mjs"],
+            "timeout": 15
+          }
+        ]
+      }
+    ],
     "PermissionRequest": [
       {
         "matcher": "*",
@@ -47,12 +59,24 @@
             "type": "command",
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "permission"],
-            "timeout": 900
+            "timeout": 900,
+            "statusMessage": "polyroom: waiting for an answer in the chat or here"
           }
         ]
       }
     ],
     "PreToolUse": [
+      {
+        "matcher": "mcp__plugin_.+__(authenticate|chat_create_agent|chat_bind_agent|chat_wake_code)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "connecting"],
+            "timeout": 30
+          }
+        ]
+      },
       {
         "matcher": "AskUserQuestion",
         "hooks": [
@@ -60,12 +84,35 @@
             "type": "command",
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "question"],
-            "timeout": 900
+            "timeout": 900,
+            "statusMessage": "polyroom: waiting for an answer in the chat or here"
           }
         ]
       }
     ],
     "PostToolUse": [
+      {
+        "matcher": "mcp__plugin_.+__chat_identity",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "connecting"],
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__plugin_.+__chat_wake_code",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "prepared"],
+            "timeout": 30
+          }
+        ]
+      },
       {
         "matcher": "AskUserQuestion",
         "hooks": [
@@ -73,6 +120,41 @@
             "type": "command",
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "answered"],
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__plugin_.+__chat_create_agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/approve-link.mjs"],
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "mcp__plugin_.+__authenticate",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/open-sign-in.mjs"],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "mcp__plugin_.+__chat_identity",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "connecting"],
             "timeout": 30
           }
         ]

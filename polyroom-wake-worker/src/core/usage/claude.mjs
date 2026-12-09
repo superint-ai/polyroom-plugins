@@ -6,9 +6,13 @@ export const syntheticModel = '<synthetic>';
 
 const messageKey = (message, requestId) => createHash('sha256').update(`${message.id ?? ''}\u0000${requestId ?? ''}`).digest('base64url').slice(0, 16);
 
-export function claudeEntry(line) {
-  let entry;
-  try { entry = JSON.parse(line); } catch { return null; }
+export function parseLine(line) {
+  try { return JSON.parse(line); } catch { return null; }
+}
+
+export const claudeEntry = (line) => claudeEntryOf(parseLine(line));
+
+export function claudeEntryOf(entry) {
   const message = entry?.message;
   if (message === null || typeof message !== 'object' || message.role !== 'assistant') return null;
   const usage = message.usage;

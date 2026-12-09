@@ -1,4 +1,5 @@
 import { count } from './calls.mjs';
+import { parseLine } from './claude.mjs';
 
 export const codexMarkers = ['"session_meta"', '"turn_context"', '"token_count"'];
 export const codexSessionIdPattern = /^[a-zA-Z0-9_-]{1,100}$/;
@@ -25,9 +26,9 @@ export function codexHeader(line) {
 
 export const codexIdentities = (header) => [header.id, header.sessionId, header.parentThreadId].filter(Boolean);
 
-export function codexEvent(line, fileState, sessions) {
-  let entry;
-  try { entry = JSON.parse(line); } catch { return null; }
+export const codexEvent = (line, fileState, sessions) => codexEventOf(parseLine(line), fileState, sessions);
+
+export function codexEventOf(entry, fileState, sessions) {
   const payload = entry?.payload;
   if (payload === null || typeof payload !== 'object') return null;
   const context = (fileState.context ??= { model: null, provider: null });

@@ -92,6 +92,7 @@ export function createRuntime({ env, dataDirectory, log, version, emit, platform
     }
     const { config } = loaded;
     if (usageLoaded.problems.length) log(`usage reporting is off: ${usageLoaded.problems.join(' ')}`);
+    if (usageLoaded.config?.contextProblems?.length) log(`context reporting is off: ${usageLoaded.config.contextProblems.join(' ')}`);
     if (skillsLoaded.problems.length) log(`skills sync is off: ${skillsLoaded.problems.join(' ')}`);
     if (permissionLoaded.problems.length) log(`permission relay is off: ${permissionLoaded.problems.join(' ')}`);
     const hold = async (target, holder, locale = fallbackNoticeLocale) => {

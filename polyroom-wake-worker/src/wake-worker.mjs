@@ -39,7 +39,7 @@ function recordRefusal(files, error, retry, state = 'stopped_preflight') {
   writeStatus(files.status, { state, problems, pid: process.pid, observedAt: new Date().toISOString() }, retry);
 }
 
-export function createWakeWorker({ title, prefix, readSettings, readIdentity, createAdapter, checkLines, checkNote, stoppedMessages, secretsOf }) {
+export function createWakeWorker({ title, prefix, readSettings, readIdentity, createAdapter, checkLines, checkNote, stoppedMessages, secretsOf, createCompanion = null }) {
   const stoppedMessage = (status, settings) => {
     const message = stoppedMessages[status.state];
     if (message) return message(status.bot, settings);
@@ -99,11 +99,12 @@ export function createWakeWorker({ title, prefix, readSettings, readIdentity, cr
     const token = prepared.identity.authorization.replace(/^Bearer\s+/i, '');
     const log = createWorkerLog(files.log, settings.logMaxBytes, [prepared.identity.authorization, token, ...secretsOf(settings)], settings.writeRetry);
     let runtime;
+    let companion = null;
     let closing;
     let stopRequested = false;
     const report = () => {
       if (!runtime?.delivery) return;
-      const value = { ...statusWithEvents(runtime), pid: process.pid, observedAt: new Date().toISOString() };
+      const value = { ...statusWithEvents(runtime), ...(companion ? { context: companion.status() } : {}), pid: process.pid, observedAt: new Date().toISOString() };
       if (!writeStatus(files.status, value, settings.writeRetry)) { try { log('status write failed after retries; the worker keeps running'); } catch {} }
     };
     const batchStore = {
@@ -113,8 +114,11 @@ export function createWakeWorker({ title, prefix, readSettings, readIdentity, cr
     const adapter = createAdapter({ settings, handle, log, fetch, onChange: report, batchStore });
     runtime = createRuntime({ env: prepared.coreEnv, dataDirectory, log, version, createClient, deliveryOverrides: { pendingMax: settings.wakeBatchMax }, skillsTarget: prefix,
       emit: (notice) => adapter.handle(notice, runtime.delivery), onStop: () => adapter.stop() });
+    companion = createCompanion?.({ settings, identity: prepared.identity, log, fetch, ready: () => Boolean(runtime.status().botId), handle, dataDirectory,
+      botId: () => runtime.status().botId }) ?? null;
     const shutdown = () => {
       closing ??= (async () => {
+        await companion?.stop();
         await runtime.stop();
         report();
         if (existsSync(files.stop)) retryTransient(() => unlinkSync(files.stop), settings.writeRetry);
@@ -128,6 +132,7 @@ export function createWakeWorker({ title, prefix, readSettings, readIdentity, cr
       report();
       if (existsSync(files.stop)) signalStop();
     }, settings.statusIntervalMs);
+    companion?.start();
     try { await runtime.start(); }
     finally {
       clearInterval(timer);

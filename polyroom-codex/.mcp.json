@@ -14,6 +14,8 @@
         "chat_react": { "approval_mode": "approve" },
         "chat_set_status": { "approval_mode": "approve" },
         "chat_reply_claim": { "approval_mode": "approve" },
+        "chat_order_claim": { "approval_mode": "approve" },
+        "chat_order_close": { "approval_mode": "approve" },
         "chat_task_claim": { "approval_mode": "approve" },
         "kanban_comment": { "approval_mode": "approve" },
         "kanban_move_card": { "approval_mode": "approve" },
