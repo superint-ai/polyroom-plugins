@@ -61,6 +61,7 @@ const catalogs = {
       pending_assigned: { by: (sender, room) => `${sender} abriu uma pendência para você sobre uma mensagem ${room}`, alone: (room) => `Abriram uma pendência para você sobre uma mensagem ${room}` },
       pending_answered: { by: (sender, room) => `${sender} respondeu a uma pendência que você abriu ${room}`, alone: (room) => `Responderam a uma pendência que você abriu ${room}` },
     },
+    pendingAnswerChangedLead: { by: (sender, room) => `${sender} trocou a resposta de uma pendência que você abriu ${room}`, alone: (room) => `Trocaram a resposta de uma pendência que você abriu ${room}` },
     otherPendingLead: { by: (sender, room) => `${sender} mandou um aviso sobre uma pendência ${room}`, alone: (room) => `Você recebeu um aviso sobre uma pendência ${room}` },
     handoffLeads: {
       handoff_offered: { by: (sender, room) => `${sender} passou uma tarefa para você ${room}: aceite ou recuse com chat_handoff_respond antes de trabalhar nela`,
@@ -155,6 +156,7 @@ const catalogs = {
       pending_assigned: { by: (sender, room) => `${sender} opened a pending item for you on a message ${room}`, alone: (room) => `A pending item was opened for you on a message ${room}` },
       pending_answered: { by: (sender, room) => `${sender} answered a pending item you opened ${room}`, alone: (room) => `A pending item you opened was answered ${room}` },
     },
+    pendingAnswerChangedLead: { by: (sender, room) => `${sender} changed the answer to a pending item you opened ${room}`, alone: (room) => `The answer to a pending item you opened was changed ${room}` },
     otherPendingLead: { by: (sender, room) => `${sender} sent a notice about a pending item ${room}`, alone: (room) => `You received a notice about a pending item ${room}` },
     handoffLeads: {
       handoff_offered: { by: (sender, room) => `${sender} handed you a task ${room}: accept or decline it with chat_handoff_respond before working on it`,
@@ -247,6 +249,7 @@ const catalogs = {
       pending_assigned: { by: (sender, room) => `${sender} abrió un pendiente para ti sobre un mensaje ${room}`, alone: (room) => `Se abrió un pendiente para ti sobre un mensaje ${room}` },
       pending_answered: { by: (sender, room) => `${sender} respondió a un pendiente que abriste ${room}`, alone: (room) => `Respondieron a un pendiente que abriste ${room}` },
     },
+    pendingAnswerChangedLead: { by: (sender, room) => `${sender} cambió la respuesta de un pendiente que abriste ${room}`, alone: (room) => `Cambiaron la respuesta de un pendiente que abriste ${room}` },
     otherPendingLead: { by: (sender, room) => `${sender} envió un aviso sobre un pendiente ${room}`, alone: (room) => `Recibiste un aviso sobre un pendiente ${room}` },
     handoffLeads: {
       handoff_offered: { by: (sender, room) => `${sender} te pasó una tarea ${room}: acéptala o recházala con chat_handoff_respond antes de trabajar en ella`,
@@ -452,14 +455,16 @@ export const isPendingNotice = (event) => event?.kind === 'pending';
 
 function pendingOf(event) {
   const pending = event.pending !== null && typeof event.pending === 'object' && !Array.isArray(event.pending) ? event.pending : {};
-  return { id: clean(pending.id), messageId: clean(pending.messageId), answerMessageId: clean(pending.answerMessageId) };
+  return { id: clean(pending.id), messageId: clean(pending.messageId), answerMessageId: clean(pending.answerMessageId),
+    changed: event.reason === 'pending_answered' && pending.changed === true };
 }
 
 function pendingContent(event, attempt, texts) {
   const roomName = clean(event.roomName);
   const room = roomName ? texts.inRoom(roomName) : texts.inRoomId(clean(event.roomId));
   const sender = senderTag(event.sender);
-  const leads = Object.hasOwn(texts.pendingLeads, event.reason) ? texts.pendingLeads[event.reason] : texts.otherPendingLead;
+  const leads = pendingOf(event).changed ? texts.pendingAnswerChangedLead
+    : Object.hasOwn(texts.pendingLeads, event.reason) ? texts.pendingLeads[event.reason] : texts.otherPendingLead;
   const lead = sender ? leads.by(sender, room) : leads.alone(room);
   const link = clean(event.link);
   return withAttempt(link ? `${lead}: ${link}` : `${lead}.`, attempt, texts);
@@ -472,6 +477,7 @@ function pendingNotification(event, attempt, origin, locale) {
   const pending = pendingOf(event);
   if (pending.messageId) meta.message_id = pending.messageId;
   if (pending.answerMessageId) meta.answer_message_id = pending.answerMessageId;
+  if (pending.changed) meta.changed = 'true';
   if (pending.id) meta.pending_id = pending.id;
   const roomName = clean(event.roomName);
   if (roomName) meta.room_name = roomName;

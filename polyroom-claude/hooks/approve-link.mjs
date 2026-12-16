@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hookLanguage, transcriptLinesOf } from './person-language.mjs';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const toolNamePart = (name) => name.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -49,14 +50,6 @@ const approveLinkOf = (url) => {
   } catch { return null; }
 };
 
-const systemLocale = () => {
-  for (const name of ['LC_ALL', 'LC_MESSAGES', 'LANG']) {
-    const value = (process.env[name] || '').trim();
-    if (value) return value === 'C' || value === 'POSIX' || value.startsWith('C.') ? '' : value;
-  }
-  try { return Intl.DateTimeFormat().resolvedOptions().locale; } catch { return ''; }
-};
-
 const sentences = {
   en: { code: 'polyroom: to create the agent, open this link, sign in with your polyroom account and type the code shown in this terminal:', cost: 'polyroom: to create the agent, open this link, sign in with your polyroom account and confirm the cost of the new agent pack:' },
   pt: { code: 'polyroom: para criar o agente, abra este link, entre com a sua conta do polyroom e digite o código mostrado neste terminal:', cost: 'polyroom: para criar o agente, abra este link, entre com a sua conta do polyroom e confirme o custo do novo pacote de agentes:' },
@@ -80,5 +73,6 @@ const waited = isObject(event.tool_input) && event.tool_input.waitSeconds !== un
 const fresh = costOnly ? !waited : typeof request.code === 'string' && request.code.length > 0;
 if (!fresh) quiet();
 
-const sentence = (sentences[systemLocale().slice(0, 2).toLowerCase()] ?? sentences.en)[costOnly ? 'cost' : 'code'];
+const { language } = hookLanguage(transcriptLinesOf(event.transcript_path));
+const sentence = (sentences[language] ?? sentences.en)[costOnly ? 'cost' : 'code'];
 process.stdout.write(`${JSON.stringify({ systemMessage: `${sentence}\n${link}` })}\n`, () => process.exit(0));

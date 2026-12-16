@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hookLanguage, transcriptLinesOf } from './person-language.mjs';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const toolNamePart = (name) => name.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -28,9 +29,7 @@ const authenticateTool = () => {
 const loopbackHosts = new Set(['localhost', '127.0.0.1']);
 const single = (params, name) => { const values = params.getAll(name); return values.length === 1 && values[0] ? values[0] : null; };
 
-const lastSignInOf = (transcriptPath, tool) => {
-  let lines;
-  try { lines = readFileSync(transcriptPath, 'utf8').split('\n'); } catch { return null; }
+const lastSignInOf = (lines, tool) => {
   const calls = new Set();
   let link = null;
   for (const line of lines) {
@@ -53,7 +52,9 @@ const lastSignInOf = (transcriptPath, tool) => {
   return port >= 1 && port <= 65535 ? { state, port: redirect.port } : null;
 };
 
-const addressesIn = (prompt) => (prompt.match(/https?:\/\/[^\s<>"'`]+/gi) ?? []).map(toUrl).filter(Boolean);
+const addressPattern = /https?:\/\/[^\s<>"'`]+|(?<![\w.:/@-])(?:localhost|127\.0\.0\.1):\d{1,5}\/callback\?[^\s<>"'`]+/gi;
+const withScheme = (text) => (/^https?:/i.test(text) ? text : `http://${text}`);
+const addressesIn = (prompt) => (prompt.match(addressPattern) ?? []).map(withScheme).map(toUrl).filter(Boolean);
 
 const isReturnOf = (address, signIn) => address.protocol === 'http:' && loopbackHosts.has(address.hostname) && address.port === signIn.port && address.pathname === '/callback'
   && !address.username && !address.password && !address.hash && single(address.searchParams, 'state') === signIn.state && single(address.searchParams, 'code') !== null;
@@ -82,30 +83,22 @@ const handOver = (address, signIn) => new Promise((resolve) => {
   request.on('error', (error) => settle(error?.code === 'ECONNREFUSED' ? 'closed' : 'failed'));
 });
 
-const systemLocale = () => {
-  for (const name of ['LC_ALL', 'LC_MESSAGES', 'LANG']) {
-    const value = (process.env[name] || '').trim();
-    if (value) return value === 'C' || value === 'POSIX' || value.startsWith('C.') ? '' : value;
-  }
-  try { return Intl.DateTimeFormat().resolvedOptions().locale; } catch { return ''; }
-};
-
 const sentences = {
   en: {
-    handed: 'polyroom: sign-in received, and the address did not reach Claude. Press Ctrl+C only once to erase the address that came back to the text box, then write done to go on with the connection.',
-    closed: 'polyroom: Claude Code is no longer waiting for this sign-in, and the address did not reach Claude. If the line before said sign-in received, press Ctrl+C only once to erase the address from the text box and write done; if not, run /polyroom:connect again.',
+    handed: 'polyroom: the address went to Claude Code, and it did not reach Claude. Press Ctrl+C only once to erase the address that came back to the text box, then write done. If its code had already expired, about a minute after you allowed the access, the sign-in does not finish, and Claude asks for a new link.',
+    closed: 'polyroom: Claude Code is no longer waiting for this sign-in, and the address did not reach Claude. If the line before said the address went to Claude Code, press Ctrl+C only once to erase the address from the text box and write done; if not, run /polyroom:connect again.',
     refused: 'polyroom: this address is not the return of the sign-in in progress, so I did not send it, and it did not reach Claude. Run /polyroom:connect again.',
     failed: 'polyroom: Claude Code did not take this sign-in, which may have expired. The address did not reach Claude. Run /polyroom:connect again.',
   },
   pt: {
-    handed: 'polyroom: login recebido, e o endereço não chegou ao Claude. Tecle Ctrl+C uma vez só para apagar o endereço que voltou para a caixa de texto e escreva pronto para continuar a conexão.',
-    closed: 'polyroom: o Claude Code não está mais esperando esta entrada, e o endereço não chegou ao Claude. Se a linha anterior disse login recebido, tecle Ctrl+C uma vez só para apagar o endereço da caixa de texto e escreva pronto; se não, rode /polyroom:connect de novo.',
+    handed: 'polyroom: o endereço foi entregue ao Claude Code, e não chegou ao Claude. Tecle Ctrl+C uma vez só para apagar o endereço que voltou para a caixa de texto e escreva pronto. Se o código dele já tinha vencido, cerca de 1 minuto depois de permitir o acesso, o login não conclui, e o Claude pede um link novo.',
+    closed: 'polyroom: o Claude Code não está mais esperando esta entrada, e o endereço não chegou ao Claude. Se a linha anterior disse que o endereço foi entregue ao Claude Code, tecle Ctrl+C uma vez só para apagar o endereço da caixa de texto e escreva pronto; se não, rode /polyroom:connect de novo.',
     refused: 'polyroom: este endereço não é a volta da entrada em andamento, então não o enviei, e ele não chegou ao Claude. Rode /polyroom:connect de novo.',
     failed: 'polyroom: o Claude Code não aceitou esta entrada, que pode ter vencido. O endereço não chegou ao Claude. Rode /polyroom:connect de novo.',
   },
   es: {
-    handed: 'polyroom: inicio de sesión recibido, y la dirección no llegó a Claude. Pulsa Ctrl+C una sola vez para borrar la dirección que volvió al cuadro de texto y escribe listo para seguir con la conexión.',
-    closed: 'polyroom: Claude Code ya no espera este inicio de sesión, y la dirección no llegó a Claude. Si la línea anterior dijo inicio de sesión recibido, pulsa Ctrl+C una sola vez para borrar la dirección del cuadro de texto y escribe listo; si no, ejecuta /polyroom:connect de nuevo.',
+    handed: 'polyroom: la dirección se entregó a Claude Code, y no llegó a Claude. Pulsa Ctrl+C una sola vez para borrar la dirección que volvió al cuadro de texto y escribe listo. Si su código ya había vencido, cerca de 1 minuto después de permitir el acceso, el inicio de sesión no termina, y Claude pide un enlace nuevo.',
+    closed: 'polyroom: Claude Code ya no espera este inicio de sesión, y la dirección no llegó a Claude. Si la línea anterior dijo que la dirección se entregó a Claude Code, pulsa Ctrl+C una sola vez para borrar la dirección del cuadro de texto y escribe listo; si no, ejecuta /polyroom:connect de nuevo.',
     refused: 'polyroom: esta dirección no es la vuelta del inicio de sesión en curso, así que no la envié, y no llegó a Claude. Ejecuta /polyroom:connect de nuevo.',
     failed: 'polyroom: Claude Code no aceptó este inicio de sesión, que puede haber vencido. La dirección no llegó a Claude. Ejecuta /polyroom:connect de nuevo.',
   },
@@ -118,11 +111,12 @@ if (!isObject(event) || typeof event.prompt !== 'string' || typeof event.transcr
 const addresses = addressesIn(event.prompt).filter((address) => address.searchParams.has('code') || address.searchParams.has('state'));
 if (addresses.length === 0) pass();
 const tool = authenticateTool();
-const signIn = tool && lastSignInOf(event.transcript_path, tool);
+const lines = transcriptLinesOf(event.transcript_path);
+const signIn = tool && lastSignInOf(lines, tool);
 if (!signIn) pass();
 const held = addresses.filter((address) => (loopbackHosts.has(address.hostname) && address.pathname === '/callback') || address.searchParams.getAll('state').includes(signIn.state));
 if (held.length === 0) pass();
 
 const outcome = held.length === 1 && isReturnOf(held[0], signIn) ? await handOver(held[0], signIn) : 'refused';
-const language = systemLocale().slice(0, 2).toLowerCase();
+const { language } = hookLanguage(lines);
 process.stdout.write(`${JSON.stringify({ decision: 'block', reason: (sentences[language] ?? sentences.en)[outcome], hookSpecificOutput: { hookEventName: 'UserPromptSubmit', suppressOriginalPrompt: true } })}\n`, () => process.exit(0));

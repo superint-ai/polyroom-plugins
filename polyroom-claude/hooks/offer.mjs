@@ -2,6 +2,7 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { systemLocale } from './person-language.mjs';
 
 const offeredSources = ['startup', 'clear'];
 
@@ -68,14 +69,6 @@ const settings = (path) => {
 
 const languageNames = { pt: 'Brazilian Portuguese', es: 'Spanish' };
 
-const systemLocale = () => {
-  for (const name of ['LC_ALL', 'LC_MESSAGES', 'LANG']) {
-    const value = (process.env[name] || '').trim();
-    if (value) return value === 'C' || value === 'POSIX' || value.startsWith('C.') ? '' : value;
-  }
-  try { return Intl.DateTimeFormat().resolvedOptions().locale; } catch { return ''; }
-};
-
 const systemLanguage = () => languageNames[systemLocale().slice(0, 2).toLowerCase()] ?? 'English';
 
 const offerText = (declined, language) => [
@@ -86,7 +79,7 @@ const offerText = (declined, language) => [
   'Write polyroom always in lowercase, also at the start of a sentence and in every language.',
   'Do not run the connect skill or call any tool on your own.',
   'To connect, they paste the connect line that polyroom shows them, say connect, or type /polyroom:connect.',
-  'The sign-in happens only in the browser: never ask the person for the return address of the browser sign-in, a code or a token, never accept one they paste, and never pass one to the complete_authentication tool.',
+  'The sign-in happens only in the browser: never ask the person for the return address of the browser sign-in, a code or a token, never accept one they paste, and never call the complete_authentication tool, with or without one.',
   `If they say not now, write an empty file at ${declined} with the Write tool, and tell them they can connect later with /polyroom:connect.`,
 ].join(' ');
 

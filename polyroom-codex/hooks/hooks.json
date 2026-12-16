@@ -1,10 +1,10 @@
 {
   "hooks": {
     "SessionStart": [
-      { "hooks": [ { "type": "command", "command": "sh \"$PLUGIN_ROOT/hooks/wake.sh\" codex session-start", "commandWindows": "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%PLUGIN_ROOT%\\hooks\\wake.ps1\" codex session-start", "timeout": 30, "statusMessage": "Checking polyroom notices" } ] }
+      { "hooks": [ { "type": "command", "command": "sh \"$PLUGIN_ROOT/hooks/wake.sh\" codex session-start", "commandWindows": "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& (Join-Path ([Environment]::GetEnvironmentVariable('PLUGIN_ROOT')) 'hooks\\wake.ps1') codex session-start\"", "timeout": 30, "statusMessage": "Checking polyroom notices" } ] }
     ],
     "Stop": [
-      { "hooks": [ { "type": "command", "command": "sh \"$PLUGIN_ROOT/hooks/wake.sh\" codex wait", "commandWindows": "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"%PLUGIN_ROOT%\\hooks\\wake.ps1\" codex wait", "timeout": 1800, "statusMessage": "Waiting for polyroom notices" } ] }
+      { "hooks": [ { "type": "command", "command": "sh \"$PLUGIN_ROOT/hooks/wake.sh\" codex wait", "commandWindows": "powershell -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"& (Join-Path ([Environment]::GetEnvironmentVariable('PLUGIN_ROOT')) 'hooks\\wake.ps1') codex wait\"", "timeout": 1800, "statusMessage": "Waiting for polyroom notices" } ] }
     ]
   }
 }

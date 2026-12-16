@@ -4,6 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { hookLanguage, transcriptLinesOf } from './person-language.mjs';
 
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const toolNamePart = (name) => name.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -108,14 +109,6 @@ const shortLinkOf = async (origin, link) => {
   return typeof url === 'string' && url.startsWith(`${origin}/e/`) && /^[A-Za-z0-9]{6,32}$/.test(url.slice(origin.length + 3)) ? url : null;
 };
 
-const systemLocale = () => {
-  for (const name of ['LC_ALL', 'LC_MESSAGES', 'LANG']) {
-    const value = (process.env[name] || '').trim();
-    if (value) return value === 'C' || value === 'POSIX' || value.startsWith('C.') ? '' : value;
-  }
-  try { return Intl.DateTimeFormat().resolvedOptions().locale; } catch { return ''; }
-};
-
 const sentences = {
   en: { opened: 'polyroom: I opened the sign-in page in your browser. If it did not show up, click the link in the box of the Done option, just below.', shown: 'polyroom: click the link in the box of the Done option, just below, and sign in with your polyroom account.' },
   pt: { opened: 'polyroom: abri a página de entrada no seu navegador. Se ela não apareceu, clique no link da caixa da opção Pronto, logo abaixo.', shown: 'polyroom: clique no link da caixa da opção Pronto, logo abaixo, e entre com a sua conta do polyroom.' },
@@ -129,9 +122,9 @@ const remoteSentences = {
 };
 
 const pasteSentences = {
-  en: 'After you allow the access, the browser shows a connection error at a localhost address: copy the whole address from its address bar and paste it here, alone, as your next message.',
-  pt: 'Depois de permitir o acesso, o navegador mostra um erro de conexão num endereço localhost: copie o endereço inteiro da barra e cole aqui, sozinho, como sua próxima mensagem.',
-  es: 'Después de permitir el acceso, el navegador muestra un error de conexión en una dirección localhost: copia la dirección completa de la barra y pégala aquí, sola, como tu próximo mensaje.',
+  en: 'After you allow the access, the browser shows a connection error at a localhost address: copy the whole address from its address bar right away and paste it here, alone, as your next message: it expires in about a minute.',
+  pt: 'Depois de permitir o acesso, o navegador mostra um erro de conexão num endereço localhost: copie logo o endereço inteiro da barra e cole aqui, sozinho, como sua próxima mensagem: ele vence em cerca de 1 minuto.',
+  es: 'Después de permitir el acceso, el navegador muestra un error de conexión en una dirección localhost: copia enseguida la dirección completa de la barra y pégala aquí, sola, como tu próximo mensaje: vence en cerca de 1 minuto.',
 };
 
 const shortSentences = {
@@ -143,13 +136,13 @@ const shortSentences = {
 const shortContexts = {
   opened: 'The polyroom plugin opened the sign-in link in the browser of this computer and showed the person a short link, for one use and a few minutes, to the same sign-in page in case the page did not show up. Do not write the short link or the sign-in link in the text of your reply or of the question. Put the whole sign-in link, alone, as the preview of the done option, for when the short link no longer works.',
   shown: 'The polyroom plugin could not open a browser on this computer and showed the person a short link, for one use and a few minutes, to the sign-in page. Do not write the short link or the sign-in link in the text of your reply or of the question. Put the whole sign-in link, alone, as the preview of the done option, for when the short link no longer works.',
-  remote: 'This computer is remote, so the browser that signs in cannot come back to it by itself. The polyroom plugin showed the person a short link, for one use and a few minutes, to the sign-in page, and told them to paste here, alone, as their next message, the address the browser shows after they allow the access; the plugin hands that address to Claude Code before it reaches you. Do not write the short link or the sign-in link in the text of your reply and do not ask with AskUserQuestion: say in one line, in the language of the person, that they paste that address here as their next message, and end the turn.',
+  remote: 'This computer is remote, so the browser that signs in cannot come back to it by itself. The polyroom plugin showed the person a short link, for one use and a few minutes, to the sign-in page, and told them to paste here, alone, as their next message, the address the browser shows after they allow the access; the plugin hands that address to Claude Code before it reaches you. Do not write the short link or the sign-in link in the text of your reply and do not ask with AskUserQuestion: say in one line, in the language of the person, that they paste that address here as their next message right away, because it expires about a minute after they allow the access, and end the turn.',
 };
 
 const contexts = {
   opened: 'The polyroom plugin opened the sign-in link in the browser of this computer and told the person that, if the page did not show up, the link is in the preview of the done option. Put the whole link, alone, as the preview of the done option, and never write it in the text of your reply or of the question.',
   shown: 'The polyroom plugin could not open a browser on this computer and told the person to click the link in the preview of the done option. Put the whole link, alone, as the preview of the done option, and never write it in the text of your reply or of the question.',
-  remote: 'This computer is remote, so the browser that signs in cannot come back to it by itself. The polyroom plugin could not open a browser and told the person to open the sign-in link you write and to paste here, alone, as their next message, the address the browser shows after they allow the access; the plugin hands that address to Claude Code before it reaches you. Write the whole sign-in link, exactly as the tool returned it, alone on its own line in the text of your reply, do not ask with AskUserQuestion, say in one line, in the language of the person, that they paste that address here as their next message, and end the turn.',
+  remote: 'This computer is remote, so the browser that signs in cannot come back to it by itself. The polyroom plugin could not open a browser and told the person to open the sign-in link you write and to paste here, alone, as their next message, the address the browser shows after they allow the access; the plugin hands that address to Claude Code before it reaches you. Write the whole sign-in link, exactly as the tool returned it, alone on its own line in the text of your reply, do not ask with AskUserQuestion, say in one line, in the language of the person, that they paste that address here as their next message right away, because it expires about a minute after they allow the access, and end the turn.',
 };
 
 const quiet = () => process.exit(0);
@@ -163,11 +156,11 @@ if (!link) quiet();
 
 const outcome = await openInBrowser(openerOf(link)) ? 'opened' : remote() ? 'remote' : 'shown';
 const shortLink = await shortLinkOf(server.origin, link);
-const language = systemLocale().slice(0, 2).toLowerCase();
+const { language, fromPerson } = hookLanguage(transcriptLinesOf(event.transcript_path));
 const pick = (table) => table[language] ?? table.en;
 const linkSentence = shortLink ? `${pick(shortSentences)[outcome === 'remote' ? 'shown' : outcome]}\n${shortLink}` : outcome === 'remote' ? pick(remoteSentences) : pick(sentences)[outcome];
 const sentence = outcome === 'remote' ? `${linkSentence}\n${pick(pasteSentences)}` : linkSentence;
-const languageNames = { pt: 'Brazilian Portuguese', es: 'Spanish' };
-const languageContext = `Write every sentence to the person in ${languageNames[language] ?? 'English'}, the language of this computer, until they write in their own words: a command such as /polyroom:connect, a lone yes or ok, an @handle or the name of a workspace does not set the language.`;
+const languageNames = { en: 'English', pt: 'Brazilian Portuguese', es: 'Spanish' };
+const languageContext = fromPerson && languageNames[language] ? `Write every sentence to the person in ${languageNames[language]}, the language they wrote in.` : `Write every sentence to the person in ${languageNames[language] ?? 'English'}, the language of this computer, until they write in their own words: a command such as /polyroom:connect, a lone yes or ok, an @handle or the name of a workspace does not set the language.`;
 const answer = { systemMessage: sentence, hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: `${(shortLink ? shortContexts : contexts)[outcome]} ${languageContext}` } };
 process.stdout.write(`${JSON.stringify(answer)}\n`, () => process.exit(0));

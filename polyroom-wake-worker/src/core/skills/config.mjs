@@ -10,7 +10,7 @@ export function readSkillsConfig(env, { companySlug }, target) {
   const dir = text(env, key);
   if (!dir) return { enabled: false, problems: [] };
   const problems = [];
-  if (!isAbsolute(dir)) problems.push(`${key} must be the absolute path of the skills folder, written in full with %USERPROFILE% or ~ already expanded, the ${target === 'codex' ? '.agents/skills' : '.claude/skills'} folder inside your user folder.`);
+  if (!isAbsolute(dir)) problems.push(`${key} must be the absolute path of the skills folder, written in full with $env:USERPROFILE or ~ already expanded, the ${target === 'codex' ? '.agents/skills' : '.claude/skills'} folder inside your user folder.`);
   if (!companySlug) problems.push(legacyAddressProblem);
   const intervalMs = integer(env, 'POLYROOM_SKILLS_SYNC_INTERVAL_MS', 60_000, 86_400_000, problems);
   return problems.length ? { enabled: false, problems } : { enabled: true, config: { dir, companySlug, intervalMs, target }, problems };

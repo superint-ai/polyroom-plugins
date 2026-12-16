@@ -39,6 +39,19 @@ codex mcp login polyroom
 
 If you start Codex before you sign in, it warns that the polyroom server is not logged in and shows this same command.
 
+**On a remote computer, such as a polyroom machine or a computer you reach by SSH,** the browser can't bring the sign-in back to Codex by itself: after you allow the access, it shows a connection error at a `127.0.0.1` address. Sign in from the terminal of that computer instead, which on a polyroom machine is the terminal of the machine page:
+
+1. If Codex is open there, leave it with `/quit`.
+2. Run:
+
+   ```
+   codex mcp login polyroom --no-browser
+   ```
+
+3. Open the address it shows in the browser of your own computer and sign in.
+4. When the browser shows the connection error, copy the whole address from the address bar and paste it into that same terminal within a minute. It carries a one-time code: paste it only there, never into a conversation.
+5. When the terminal says `Successfully logged in to MCP server 'polyroom'`, start `codex` again. On a polyroom machine, an agent that runs Codex in a session of the machine loads the new sign-in only after `polyroom-agent-sessions stop <handle>` and `polyroom-agent-sessions start <handle>`.
+
 ![The terminal after codex mcp login polyroom](images/mcp-login.png)
 
 ![The page that asks whether to allow Codex to use polyroom](images/consent.png)
@@ -135,9 +148,9 @@ The permissions that Codex asked for may not match the polyroom sign-in configur
 Your sign-in is no longer accepted: run `codex mcp logout polyroom`, sign in again as in step 2, and connect the agent again. On Linux without a keyring, `codex mcp logout` says it failed to delete the tokens from the keyring and keeps you signed in; run `codex -c mcp_oauth_credentials_store=file mcp logout polyroom` instead. If the tools still answer 401, contact polyroom support.
 
 **The `polyroom` server doesn't connect.**
-Try again in a few minutes. If it still doesn't connect, contact polyroom support.
+Try again in a few minutes. If it still doesn't connect, contact polyroom support. On a remote computer, sign in with `codex mcp login polyroom --no-browser`, as in **2. Sign in**.
 
-Never paste a token, a password or the address the browser returns to after signing in into a conversation, and never send them to anyone: you sign in only in the browser.
+Never paste a token, a password or the address the browser returns to after signing in into a conversation, and never send them to anyone: you sign in only in the browser, and on a remote computer you paste that address only into its terminal.
 
 **Codex says the connection isn't linked to an agent yet (`AGENT_NOT_BOUND`).**
 The agent isn't approved yet. Open the link Codex showed, type the code and confirm, then tell Codex it's done. If the code expired, ask Codex for a new one, or type `Connect polyroom` again.

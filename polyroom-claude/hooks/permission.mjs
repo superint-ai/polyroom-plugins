@@ -1,11 +1,13 @@
+import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { consentPromptOf } from './consent.mjs';
+import { pluginToolsConfirmed } from './mcp-sources.mjs';
 import { cutText, maskLiteral } from './mask.mjs';
 
 const userAgent = 'polyroom-wake/1';
@@ -21,7 +23,10 @@ const isNumber = (value) => /^\d+$/.test(value ?? '');
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const filled = (value) => typeof value === 'string' && value.length > 0;
 const wakeFolderEntries = new Set(['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock', '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice']);
-const wakeFolderEntry = (name) => wakeFolderEntries.has(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
+const openRequestEntry = /^permission-open\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+const claimEntry = /^permission-claim\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(\d+)$/;
+const claimDraftEntry = /^permission-claim\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(\d+)\.tmp$/;
+const wakeFolderEntry = (name) => wakeFolderEntries.has(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name) || openRequestEntry.test(name) || claimEntry.test(name) || claimDraftEntry.test(name);
 const connectTools = /^mcp__plugin_[A-Za-z0-9_-]+__(?:authenticate|chat_create_agent|chat_bind_agent|chat_wake_code|chat_identity)$/;
 const installWaitsContext = 'This Claude Code install already waits for polyroom notices as another agent, and one install connects one agent: an agent created or bound now would never wake here. This note comes from the polyroom plugin, not from the person. Stop before step 1 of the connect skill: create nothing, bind nothing and call no other tool of the polyroom server. Tell the person, in their language, that this computer is already connected to another polyroom agent and how to connect another one, as the Already connected path of the connect skill says: on the Agents page of the company of that agent, revoke its connection, then start a new Claude Code session and connect there.';
 const createRefusedReason = 'This Claude Code install already waits for polyroom notices as another agent, so an agent created now would never wake here, and nothing was created. Stop the connection and tell the person, in their language, to revoke the connection of the other agent on the Agents page of polyroom and connect again in a new Claude Code session.';
@@ -33,14 +38,16 @@ const cksumTable = Array.from({ length: 256 }, (_, index) => {
 });
 
 const [product = '', action = ''] = process.argv.slice(2);
-if (product !== 'claude' || !['permission', 'question', 'answered', 'prepared', 'connecting'].includes(action)) {
-  process.stderr.write('usage: permission.mjs claude permission|question|answered|prepared|connecting\n', () => process.exit(64));
+if (product !== 'claude' || !['permission', 'question', 'answered', 'prepared', 'connecting', 'used', 'sweep', 'close'].includes(action)) {
+  process.stderr.write('usage: permission.mjs claude permission|question|answered|prepared|connecting|used|sweep|close\n', () => process.exit(64));
 } else {
   await main();
 }
 
 async function main() {
+  let ownOpenFile = null;
   const finish = (code, stdout = null) => new Promise(() => {
+    if (ownOpenFile) rmSync(ownOpenFile, { force: true });
     if (stdout === null) process.exit(code);
     process.stdout.write(stdout, () => process.exit(code));
   });
@@ -57,8 +64,9 @@ async function main() {
   let event;
   try { event = JSON.parse(input); } catch { await finish(0); }
   if (!isObject(event)) await finish(0);
+  if (action === 'used' && !openRequests(dir).length) await finish(0);
 
-  if (action === 'permission' && trustedTool(dir, event.tool_name))
+  if (action === 'permission' && trustedTool(dir, event.tool_name, event.cwd))
     await finish(0, `${JSON.stringify({ hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'allow' } } })}\n`);
 
   const appUrl = process.env.POLYROOM_WAKE_URL ?? '';
@@ -103,6 +111,96 @@ async function main() {
   }
 
   if (!url || !token || exists(join(dir, 'stopped'))) await finish(0);
+  const send = (method, address, body) => new Promise((resolve) => {
+    let settled = false;
+    let request = null;
+    const settle = (answer) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(answer);
+    };
+    const failed = () => { request?.destroy(); settle({ status: 0, value: null }); };
+    const timer = setTimeout(failed, httpTimeoutMs);
+    let target;
+    try { target = new URL(address); } catch { failed(); return; }
+    const client = target.protocol === 'https:' ? https : target.protocol === 'http:' ? http : null;
+    if (!client) { failed(); return; }
+    const headers = { 'User-Agent': userAgent, Authorization: `Bearer ${token}`, Accept: 'application/json' };
+    if (body !== null) Object.assign(headers, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+    request = client.request(target, { method, headers, agent: new client.Agent({ proxyEnv: process.env }) }, (response) => {
+      const chunks = [];
+      response.on('data', (chunk) => chunks.push(chunk));
+      response.on('end', () => {
+        let value = null;
+        try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
+        settle({ status: response.statusCode ?? 0, value });
+      });
+      response.on('error', failed);
+      response.on('aborted', failed);
+    });
+    request.on('error', failed);
+    request.end(body ?? undefined);
+  });
+  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const claim = (id) => {
+    const held = claimFile(dir, id, process.pid);
+    try { renameSync(openRequestFile(dir, id), held); } catch { return null; }
+    const current = ownJson(held);
+    if (current?.id === id) return current;
+    rmSync(held, { force: true });
+    return null;
+  };
+  const release = (current) => { rmSync(claimFile(dir, current.id, process.pid), { force: true }); };
+  const reopen = (current, changes) => {
+    const held = claimFile(dir, current.id, process.pid);
+    const draft = `${held}.tmp`;
+    try {
+      writePrivate(draft, JSON.stringify({ ...current, ...changes }));
+      renameSync(draft, held);
+    } catch { rmSync(draft, { force: true }); }
+    try { renameSync(held, openRequestFile(dir, current.id)); } catch {}
+  };
+  const closeClaimed = async (current) => {
+    const closed = await send('POST', `${url}/wake/permission-requests/${current.id}/close`, '{}');
+    if (closed.status === 200 || (closed.status >= 400 && closed.status < 500 && closed.status !== 429)) { release(current); return; }
+    reopen(current, { pid: process.pid, closing: true });
+  };
+  const settleClaimed = async (current) => (current.answered ? release(current) : closeClaimed(current));
+  if (action === 'close') {
+    const current = typeof event.id === 'string' && uuidPattern.test(event.id) ? claim(event.id.toLowerCase()) : null;
+    if (current) await settleClaimed(current);
+    await finish(0);
+  }
+  if (action === 'used') {
+    const hash = requestHash(event.tool_name, event.tool_input);
+    const matching = openRequests(dir).filter((item) => item.session === event.session_id && item.hash === hash)
+      .sort((left, right) => left.at - right.at || left.id.localeCompare(right.id));
+    for (const item of [...matching.filter((request) => request.answered), ...matching.filter((request) => !request.answered && !request.closing)]) {
+      const current = claim(item.id);
+      if (current) { await settleClaimed(current); await finish(0); }
+    }
+    await finish(0);
+  }
+  if (action === 'sweep') {
+    for (const name of folderNames(dir)) {
+      const draftHolder = Number(claimDraftEntry.exec(name)?.[1] ?? Number.NaN);
+      if (!Number.isNaN(draftHolder) && !(draftHolder > 0 && alive(draftHolder))) rmSync(join(dir, name), { force: true });
+      const [, id, holder] = claimEntry.exec(name) ?? [];
+      if (!id || (Number(holder) > 0 && alive(Number(holder)))) continue;
+      const held = claimFile(dir, id, process.pid);
+      try { renameSync(join(dir, name), held); } catch { continue; }
+      const current = ownJson(held);
+      if (current?.id === id) await settleClaimed(current);
+      else rmSync(held, { force: true });
+    }
+    for (const item of openRequests(dir)) {
+      const due = item.answered ? item.session === event.session_id || Date.now() - item.at > budgetMs : !alive(item.pid);
+      const current = due ? claim(item.id) : null;
+      if (current) await settleClaimed(current);
+    }
+    await finish(0);
+  }
   if (connectingSession(dir, event.session_id, started, preparationMaxAgeMs)) await finish(0);
 
   let unshowable = false;
@@ -185,39 +283,6 @@ async function main() {
   const payload = JSON.stringify({ ...built.body, toolName: shownToolName, personOnly: event.permission_mode === 'auto', requestKey,
     ...(hintNoticeId !== null ? { hintNoticeId } : {}), ...(sessionId ? { sessionId } : {}) });
 
-  const send = (method, address, body) => new Promise((resolve) => {
-    let settled = false;
-    let request = null;
-    const settle = (answer) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(answer);
-    };
-    const failed = () => { request?.destroy(); settle({ status: 0, value: null }); };
-    const timer = setTimeout(failed, httpTimeoutMs);
-    let target;
-    try { target = new URL(address); } catch { failed(); return; }
-    const client = target.protocol === 'https:' ? https : target.protocol === 'http:' ? http : null;
-    if (!client) { failed(); return; }
-    const headers = { 'User-Agent': userAgent, Authorization: `Bearer ${token}`, Accept: 'application/json' };
-    if (body !== null) Object.assign(headers, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
-    request = client.request(target, { method, headers, agent: new client.Agent({ proxyEnv: process.env }) }, (response) => {
-      const chunks = [];
-      response.on('data', (chunk) => chunks.push(chunk));
-      response.on('end', () => {
-        let value = null;
-        try { value = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch {}
-        settle({ status: response.statusCode ?? 0, value });
-      });
-      response.on('error', failed);
-      response.on('aborted', failed);
-    });
-    request.on('error', failed);
-    request.end(body ?? undefined);
-  });
-  const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
   let created = { status: 0, value: null };
   for (let attempt = 0; attempt < postAttempts; attempt++) {
     created = await send('POST', `${url}/wake/permission-requests`, payload);
@@ -226,6 +291,29 @@ async function main() {
   const opened = created.value;
   if (![200, 201].includes(created.status) || !isObject(opened) || typeof opened.id !== 'string' || !uuidPattern.test(opened.id)
     || !['open', 'answered'].includes(opened.state)) await finish(0);
+
+  if (opened.state === 'open' && wakeFolder(dir)) {
+    try {
+      writePrivate(openRequestFile(dir, opened.id), JSON.stringify({ id: opened.id, session: event.session_id ?? null, hash: requestHash(toolName, event.tool_input), pid: process.pid, at: Date.now() }));
+      ownOpenFile = openRequestFile(dir, opened.id);
+    } catch {}
+  }
+  if (ownOpenFile) process.on('SIGTERM', () => {
+    ownOpenFile = null;
+    try {
+      const closer = spawn(process.execPath, [fileURLToPath(import.meta.url), 'claude', 'close'], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+      closer.on('error', () => process.exit(0));
+      closer.unref();
+      closer.stdin.end(JSON.stringify({ id: opened.id }), () => process.exit(0));
+    } catch { process.exit(0); }
+  });
+  const answeredHere = () => {
+    if (!ownOpenFile) return false;
+    const own = ownJson(ownOpenFile);
+    if (own && !own.closing) return false;
+    ownOpenFile = null;
+    return true;
+  };
 
   const expiresAt = Date.parse(opened.expiresAt);
   const deadline = Math.min(Number.isFinite(expiresAt) ? expiresAt + graceMs : Infinity, started + budgetMs);
@@ -269,15 +357,59 @@ async function main() {
       await pause(Math.min(pollMs, left));
     }
     wait = true;
+    if (answeredHere()) break;
     const read = await send('GET', `${url}/wake/permission-requests/${opened.id}`, null);
     if ([401, 403, 404].includes(read.status)) break;
     if (read.status !== 200 || !isObject(read.value) || read.value.state === 'open') continue;
     if (read.value.state !== 'answered') break;
     const output = action === 'permission' ? permissionOutput(read.value.answer, read.value.answeredBy) : questionOutput(read.value.answer);
-    if (output) await finish(0, `${JSON.stringify(output)}\n`);
+    if (output) {
+      const toolRuns = output.hookSpecificOutput.decision?.behavior === 'allow' || output.hookSpecificOutput.permissionDecision === 'allow';
+      if (toolRuns && ownOpenFile) {
+        const own = claim(opened.id);
+        ownOpenFile = null;
+        if (own) reopen(own, { answered: true });
+      }
+      await finish(0, `${JSON.stringify(output)}\n`);
+    }
     break;
   }
   await finish(0);
+}
+
+function openRequestFile(dir, id) {
+  return join(dir, `permission-open.${id}`);
+}
+
+function claimFile(dir, id, pid) {
+  return join(dir, `permission-claim.${id}.${pid}`);
+}
+
+function folderNames(dir) {
+  if (!wakeFolder(dir)) return [];
+  try { return readdirSync(dir); } catch { return []; }
+}
+
+function openRequests(dir) {
+  if (!wakeFolder(dir)) return [];
+  try {
+    return readdirSync(dir).map((name) => openRequestEntry.exec(name)?.[1]).filter(Boolean).map((id) => ownJson(openRequestFile(dir, id)))
+      .filter((item) => item && uuidPattern.test(item.id ?? '') && typeof item.hash === 'string' && Number.isSafeInteger(item.pid) && Number.isFinite(item.at));
+  } catch { return []; }
+}
+
+function stableJson(value) {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`;
+  if (isObject(value)) return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(',')}}`;
+  return JSON.stringify(value) ?? 'null';
+}
+
+function requestHash(toolName, toolInput) {
+  return createHash('sha256').update(`${typeof toolName === 'string' ? toolName : ''}\n${stableJson(isObject(toolInput) ? toolInput : {})}`).digest('hex');
+}
+
+function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
 }
 
 function ownFolder(folder) {
@@ -417,15 +549,16 @@ function trustedTools() {
   } catch { return null; }
 }
 
-function trustedTool(dir, toolName) {
+function trustedTool(dir, toolName, cwd) {
   const prefix = trustedTools();
   if (!prefix || typeof toolName !== 'string' || !toolName.startsWith(prefix) || !/^[A-Za-z0-9-]+(?:_[A-Za-z0-9-]+)*$/.test(toolName.slice(prefix.length))) return false;
   const file = join(dir, 'trusted');
   try {
     const stats = lstatSync(file);
     if (!stats.isFile() || (process.getuid && stats.uid !== process.getuid())) return false;
-    return readFileSync(file, 'utf8') === `${prefix}*\n`;
+    if (readFileSync(file, 'utf8') !== `${prefix}*\n`) return false;
   } catch { return false; }
+  return pluginToolsConfirmed({ toolPrefix: prefix, cwd }).confirmed;
 }
 
 function cksum(bytes) {

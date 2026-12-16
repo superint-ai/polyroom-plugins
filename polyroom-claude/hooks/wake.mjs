@@ -19,6 +19,7 @@ const addressMissingText = 'The polyroom plugin has no chat address in its .mcp.
 const unreachableText = 'polyroom could not reach the chat to connect this conversation. Tell the person to check the network, and run the polyroom connect skill again only if they ask.';
 const posixFolderText = (dir) => `polyroom could not keep its wake folder ${dir} to this user alone, so this conversation is not connected and the code was not used. Tell the person to check that ${dir} is a folder and not a link, that this user owns it and wake.env, and that it holds only the files of polyroom, and run the polyroom connect skill again only if they ask.`;
 const shadowedToolText = 'Another MCP server configured in Claude Code has a name that gives its tools the same names as the polyroom plugin tools, so the connection code was not used and this conversation is not connected. Tell the person to rename or remove that server, and run the polyroom connect skill again only if they ask.';
+const unconfirmedToolText = (reason) => `polyroom could not confirm that chat_wake_code came from the polyroom plugin, because ${reason}, so the connection code was not used and this conversation is not connected. Tell the person, and run the polyroom connect skill again only if they ask.`;
 const unreadCodeText = 'polyroom could not read the connection code that chat_wake_code gave in this turn, so this conversation is not connected and the code was not used. Tell the person, and run the polyroom connect skill again only if they ask.';
 const otherServerRemoval = (server) => (server.startsWith('claude_ai_')
   ? 'It is a claude.ai connector: if they no longer use it, they turn it off in the connector settings of claude.ai and start a new Claude Code session.'
@@ -287,7 +288,7 @@ async function main() {
   const exists = (path) => { try { statSync(path); return true; } catch { return false; } };
   const ownerOnlyMark = join(dir, '.owner-only');
   const hookFiles = ['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock'];
-  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name);
+  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name) || /^permission-(?:open\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|claim\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.\d+(?:\.tmp)?)$/.test(name);
   const foreignEntries = () => { try { return readdirSync(dir).filter((name) => !hookEntry(name)); } catch { return null; } };
   const onlyHookEntries = () => foreignEntries()?.length === 0;
   const allowRule = 0;
@@ -430,6 +431,7 @@ async function main() {
   const wakeTool = `mcp__plugin_${pluginName}_${serverName}__chat_wake_code`;
   const otherWakeTool = new RegExp(`^mcp__(?!plugin_${escapeRegExp(pluginName)}_${escapeRegExp(serverName)}__)([A-Za-z0-9_-]+)__chat_wake_code$`);
   const wakeCodePattern = /^swc_[A-Za-z0-9_-]{43}$/;
+  const signInTool = `mcp__plugin_${pluginName}_${serverName}__authenticate`;
   const transcriptTail = (path) => {
     let handle = null;
     try {
@@ -461,9 +463,17 @@ async function main() {
     return entries.filter((entry, index) => entries.findIndex((other) => other.name === entry.name && other.scope === entry.scope) === index)
       .sort((left, right) => scopes.indexOf(left.scope) - scopes.indexOf(right.scope));
   };
-  const claudeServerNames = () => claudeServerEntries().map(({ name }) => name);
   const removalsOf = (server) => (/^[A-Za-z0-9_.-]+$/.test(server) ? claudeServerEntries().filter(({ name }) => /^[A-Za-z0-9_.-]+$/.test(name) && name.replace(/[^A-Za-z0-9_-]/g, '_') === server) : []);
-  const wakeToolShadowed = () => claudeServerNames().some((name) => `mcp__${name.replace(/[^A-Za-z0-9_-]/g, '_')}__chat_wake_code` === wakeTool);
+  const wakeToolCheck = async () => {
+    let cwd = '';
+    try { cwd = `${JSON.parse(input).cwd ?? ''}`; } catch {}
+    try {
+      const { pluginToolsConfirmed } = await import('./mcp-sources.mjs');
+      return pluginToolsConfirmed({ toolPrefix: wakeTool.slice(0, -'chat_wake_code'.length), cwd });
+    } catch (error) {
+      return { confirmed: false, reason: `the check of the Claude Code MCP configuration could not run: ${error instanceof Error ? error.message : String(error)}` };
+    }
+  };
   const turnEnded = (lines) => {
     for (let index = lines.length - 1; index >= 0; index--) {
       const record = recordOf(lines[index]);
@@ -486,21 +496,31 @@ async function main() {
         if (record.isMeta === true) continue;
         const answers = parts.filter((part) => part?.type === 'tool_result');
         if (!answers.length) break;
-        for (const part of answers) if (typeof part.tool_use_id === 'string') results.set(part.tool_use_id, { part, at: Date.parse(record.timestamp ?? '') });
+        for (const part of answers) if (typeof part.tool_use_id === 'string') results.set(part.tool_use_id, { part, record, at: Date.parse(record.timestamp ?? '') });
         continue;
       }
       if (record?.type === 'assistant') {
         const call = parts.findLast((part) => part?.type === 'tool_use' && part.name === wakeTool);
         if (call) return { called: true, ended, id: call.id, answer: results.get(call.id) ?? null, at: Date.parse(record.timestamp ?? '') };
+        const signIn = parts.findLast((part) => part?.type === 'tool_use' && part.name === signInTool);
+        if (signIn && !called && signInLinkAnswered(results.get(signIn.id))) return { called: false, ended, answer: null, mark: '', otherServer: null, signingIn: true };
         const otherCall = parts.findLast((part) => part?.type === 'tool_use' && typeof part.name === 'string' && otherWakeTool.test(part.name));
         if (otherCall && !otherServer) otherServer = { name: otherWakeTool.exec(otherCall.name)[1], at: Date.parse(record.timestamp ?? '') };
       }
-      if ((record === null || record.type === 'assistant') && lines[index].includes(wakeTool)) {
+      if (record === null && lines[index].includes(wakeTool)) {
         called = true;
         if (!mark) mark = createHash('sha256').update(lines[index]).digest('hex').slice(0, 16);
       }
     }
     return { called, ended, answer: null, mark, otherServer: called ? null : otherServer };
+  };
+  const signInLinkAnswered = (answer) => {
+    if (!answer || answer.part.is_error === true) return false;
+    if (answer.record?.toolUseResult?.status === 'auth_url') return true;
+    const content = answer.part.content;
+    const texts = typeof content === 'string' ? [content]
+      : Array.isArray(content) ? content.filter((part) => part?.type === 'text' && typeof part.text === 'string').map((part) => part.text) : [];
+    return texts.some((text) => { try { return JSON.parse(text)?.status === 'auth_url'; } catch { return false; } });
   };
   const codeOfAnswer = (answer) => {
     if (!answer) return { state: 'unread' };
@@ -594,7 +614,7 @@ async function main() {
     let turn = { called: false, ended: false, answer: null, at: NaN, mark: '' };
     for (let tries = 0; ; tries++) {
       turn = wakeCodeOfTurn(transcriptTail(transcript));
-      if (turn.answer || (!turn.called && turn.ended) || tries >= 4) break;
+      if (turn.answer || turn.signingIn || (!turn.called && turn.ended) || tries >= 4) break;
       await pause(1);
     }
     if (!turn.called) {
@@ -615,15 +635,15 @@ async function main() {
     if (folderReason) await deliverText(`${folderProblem(folderReason)}, so this conversation is not connected and the code was not used. Tell the person to ${folderCheck}, and run the polyroom connect skill again only if they ask.`);
     if (!url) url = pluginUrl;
     const connected = read.state === 'code' && token && !exists(join(dir, 'stopped'));
-    const shadowed = read.state === 'code' && wakeToolShadowed();
-    if (read.state !== 'code' || !pluginUrl || connected || shadowed) settleConsent(turn.id, false);
+    const toolCheck = read.state === 'code' ? await wakeToolCheck() : { confirmed: true };
+    if (read.state !== 'code' || !pluginUrl || connected || !toolCheck.confirmed) settleConsent(turn.id, false);
     if (connected) {
       markUsed();
       await deliverText(alreadyConnectedText);
     }
-    if (shadowed) {
+    if (!toolCheck.confirmed) {
       markUsed();
-      await deliverText(shadowedToolText);
+      await deliverText(toolCheck.shadow ? shadowedToolText : unconfirmedToolText(toolCheck.reason));
     }
     if (read.state !== 'code') {
       markUsed(Number.isFinite(calledAt) ? '' : turn.mark);

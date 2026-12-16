@@ -35,6 +35,12 @@
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/wake.mjs", "claude", "wait"],
             "asyncRewake": true,
             "timeout": 1800
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "sweep"],
+            "timeout": 30
           }
         ]
       }
@@ -47,6 +53,12 @@
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/sign-in-return.mjs"],
             "timeout": 15
+          },
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "sweep"],
+            "timeout": 30
           }
         ]
       }
@@ -145,6 +157,17 @@
             "timeout": 30
           }
         ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "used"],
+            "timeout": 30
+          }
+        ]
       }
     ],
     "PostToolUseFailure": [
@@ -155,6 +178,29 @@
             "type": "command",
             "command": "node",
             "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "connecting"],
+            "timeout": 30
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "used"],
+            "timeout": 30
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node",
+            "args": ["${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs", "claude", "sweep"],
             "timeout": 30
           }
         ]

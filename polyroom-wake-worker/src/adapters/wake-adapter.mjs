@@ -10,6 +10,7 @@ const nested = (value, key) => value !== null && typeof value === 'object' && !A
 const describe = (event) => {
   const kind = identifier(event.kind) ?? 'message';
   const reason = identifier(event.reason);
+  const changed = reason === 'pending_answered' && event.pending?.changed === true ? ', answer changed' : '';
   const references = [
     ['room', identifier(event.roomId)],
     ['message', identifier(event.messageId) ?? nested(event.pending, 'messageId')],
@@ -18,7 +19,7 @@ const describe = (event) => {
     ['decision', nested(event.decision, 'id')],
     ['pending item', nested(event.pending, 'id')],
   ].filter(([, value]) => value).map(([name, value]) => `${name} ${value}`);
-  return `${kind}${reason ? ` (${reason})` : ''}${references.length ? `, ${references.join(', ')}` : ''}`;
+  return `${kind}${reason ? ` (${reason}${changed})` : ''}${references.length ? `, ${references.join(', ')}` : ''}`;
 };
 
 const toolsOf = (serverName) => `the polyroom MCP tools (server "${identifier(serverName) ?? 'polyroom'}")`;
