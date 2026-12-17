@@ -15,6 +15,7 @@ const unknownCursor = '999999999999999';
 const destinations = new Set(['session', 'localSettings', 'projectSettings', 'userSettings', 'cliArg']);
 const behaviors = new Set(['allow', 'deny', 'ask']);
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const cardReferencePattern = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z]{2,10}-\d{1,9})$/i;
 const suggestionIndexMax = 1000;
 const nameMaxChars = 200;
 const sessionIdMaxChars = 200;
@@ -22,11 +23,11 @@ const toolNamePart = (name) => name.replace(/[^A-Za-z0-9_-]/g, '_');
 const isNumber = (value) => /^\d+$/.test(value ?? '');
 const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const filled = (value) => typeof value === 'string' && value.length > 0;
-const wakeFolderEntries = new Set(['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock', '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice']);
+const wakeFolderEntries = new Set(['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock', '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice', 'pending.lock', 'pending-lock-stuck']);
 const openRequestEntry = /^permission-open\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const claimEntry = /^permission-claim\.([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(\d+)$/;
 const claimDraftEntry = /^permission-claim\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(\d+)\.tmp$/;
-const wakeFolderEntry = (name) => wakeFolderEntries.has(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name) || openRequestEntry.test(name) || claimEntry.test(name) || claimDraftEntry.test(name);
+const wakeFolderEntry = (name) => wakeFolderEntries.has(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status|pending-lock)\.\d+$/.test(name) || openRequestEntry.test(name) || claimEntry.test(name) || claimDraftEntry.test(name);
 const connectTools = /^mcp__plugin_[A-Za-z0-9_-]+__(?:authenticate|chat_create_agent|chat_bind_agent|chat_wake_code|chat_identity)$/;
 const installWaitsContext = 'This Claude Code install already waits for polyroom notices as another agent, and one install connects one agent: an agent created or bound now would never wake here. This note comes from the polyroom plugin, not from the person. Stop before step 1 of the connect skill: create nothing, bind nothing and call no other tool of the polyroom server. Tell the person, in their language, that this computer is already connected to another polyroom agent and how to connect another one, as the Already connected path of the connect skill says: on the Agents page of the company of that agent, revoke its connection, then start a new Claude Code session and connect there.';
 const createRefusedReason = 'This Claude Code install already waits for polyroom notices as another agent, so an agent created now would never wake here, and nothing was created. Stop the connection and tell the person, in their language, to revoke the connection of the other agent on the Agents page of polyroom and connect again in a new Claude Code session.';
@@ -280,14 +281,20 @@ async function main() {
   const hintNoticeId = markedNumber(join(dir, 'pending')) ?? markedNumber(join(dir, 'cursor'));
   const sessionId = filled(event.session_id) && event.session_id.length <= sessionIdMaxChars ? event.session_id : null;
   const requestKey = randomUUID();
-  const payload = JSON.stringify({ ...built.body, toolName: shownToolName, personOnly: event.permission_mode === 'auto', requestKey,
-    ...(hintNoticeId !== null ? { hintNoticeId } : {}), ...(sessionId ? { sessionId } : {}) });
+  const target = targetOf(toolName, toolInput, event.cwd);
+  const payloadWith = (place) => JSON.stringify({ ...built.body, toolName: shownToolName, personOnly: event.permission_mode === 'auto', requestKey,
+    ...(hintNoticeId !== null ? { hintNoticeId } : {}), ...(sessionId ? { sessionId } : {}), ...(place ? { target: place } : {}) });
 
-  let created = { status: 0, value: null };
-  for (let attempt = 0; attempt < postAttempts; attempt++) {
-    created = await send('POST', `${url}/wake/permission-requests`, payload);
-    if (created.status !== 0 && created.status < 500) break;
-  }
+  const post = async (payload) => {
+    let answer = { status: 0, value: null };
+    for (let attempt = 0; attempt < postAttempts; attempt++) {
+      answer = await send('POST', `${url}/wake/permission-requests`, payload);
+      if (answer.status !== 0 && answer.status < 500) break;
+    }
+    return answer;
+  };
+  let created = await post(payloadWith(target));
+  if (target && created.status === 400) created = await post(payloadWith(null));
   const opened = created.value;
   if (![200, 201].includes(created.status) || !isObject(opened) || typeof opened.id !== 'string' || !uuidPattern.test(opened.id)
     || !['open', 'answered'].includes(opened.state)) await finish(0);
@@ -547,6 +554,17 @@ function trustedTools() {
     if (typeof plugin !== 'string' || !plugin || servers.length !== 1) return null;
     return `mcp__plugin_${toolNamePart(plugin)}_${toolNamePart(servers[0])}__`;
   } catch { return null; }
+}
+
+function targetOf(toolName, toolInput, cwd) {
+  const prefix = trustedTools();
+  if (!prefix || !toolName.startsWith(prefix)) return null;
+  const target = {
+    ...(typeof toolInput.roomId === 'string' && uuidPattern.test(toolInput.roomId) ? { roomId: toolInput.roomId } : {}),
+    ...(typeof toolInput.card === 'string' && cardReferencePattern.test(toolInput.card) ? { card: toolInput.card } : {}),
+  };
+  if (!Object.keys(target).length) return null;
+  return pluginToolsConfirmed({ toolPrefix: prefix, cwd }).confirmed ? target : null;
 }
 
 function trustedTool(dir, toolName, cwd) {

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { chmodSync, closeSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import { homedir } from 'node:os';
@@ -64,9 +64,9 @@ const cksumTable = Array.from({ length: 256 }, (_, index) => {
 });
 
 const [product = '', action = ''] = process.argv.slice(2);
-const actions = { codex: ['wait', 'session-start', 'claim'], claude: ['wait', 'listen', 'session-start', 'claim'] };
+const actions = { codex: ['wait', 'session-start', 'claim'], claude: ['wait', 'listen', 'session-start', 'claim', 'interrupt'] };
 if (!Object.hasOwn(actions, product) || !actions[product].includes(action)) {
-  process.stderr.write('usage: wake.mjs codex wait|session-start|claim, or wake.mjs claude wait|listen|session-start|claim\n', () => process.exit(64));
+  process.stderr.write('usage: wake.mjs codex wait|session-start|claim, or wake.mjs claude wait|listen|session-start|claim|interrupt\n', () => process.exit(64));
 } else {
   await main();
 }
@@ -88,6 +88,13 @@ async function main() {
   const config = join(dir, 'wake.env');
   const temporary = `${config}.${process.pid}.tmp`;
   const lock = join(dir, 'wake.lock');
+  const pendingLock = join(dir, 'pending.lock');
+  let pendingLockOwner = '';
+  const releasePendingLock = () => {
+    if (!pendingLockOwner) return;
+    try { rmSync(join(pendingLock, pendingLockOwner)); rmdirSync(pendingLock); } catch {}
+    pendingLockOwner = '';
+  };
   const staged = join(lock, `.new.${process.pid}`);
   let record = '';
   let current = null;
@@ -105,6 +112,7 @@ async function main() {
   };
   const cleanup = () => {
     current?.destroy();
+    releasePendingLock();
     remove(temporary);
     remove(staged);
     release();
@@ -164,8 +172,8 @@ async function main() {
     let names;
     try { names = readdirSync(dir); } catch { return; }
     for (const name of names) {
-      const owner = /^\.(?:auth|headers|body|status)\.(\d+)$/.exec(name)?.[1] ?? /^wake\.env\.(\d+)\.tmp$/.exec(name)?.[1];
-      if (owner && (Number(owner) === process.pid || !alive(Number(owner)))) remove(join(dir, name));
+      const owner = /^\.(?:auth|headers|body|status|pending-lock)\.(\d+)$/.exec(name)?.[1] ?? /^wake\.env\.(\d+)\.tmp$/.exec(name)?.[1];
+      if (owner && (Number(owner) === process.pid || !alive(Number(owner)))) { try { rmSync(join(dir, name), { recursive: true, force: true }); } catch {} }
     }
   };
   sweep();
@@ -183,6 +191,8 @@ async function main() {
   const takeoverSeconds = numberSetting(values, 'POLYROOM_WAKE_TAKEOVER_SECONDS', 5);
   const cooperative = (values.POLYROOM_WAKE_STOP || (platform === 'win32' ? 'cooperative' : 'signal')) === 'cooperative';
   const staleMs = heartbeatMs * 4;
+  const pendingLockWaitMs = Math.max(numberSetting(values, 'POLYROOM_WAKE_PENDING_LOCK_WAIT_MS', 2000), 100);
+  const pendingLockMaxAgeMs = Math.max(numberSetting(values, 'POLYROOM_WAKE_PENDING_LOCK_MAX_AGE_MS', 30000), 1000);
   const icaclsTimeoutMs = Math.max(numberSetting(values, 'POLYROOM_WAKE_ICACLS_TIMEOUT_MS', 10000), 1000);
 
   const marks = () => {
@@ -211,6 +221,62 @@ async function main() {
     return parts.length === 3 && (parts[0] === posix || parts[0] === sha) && parts[1] === pending.number ? parts[2] : '';
   };
   const removePending = () => { remove(join(dir, 'pending')); remove(join(dir, 'pending-session')); };
+  const startMarkOf = (pid) => {
+    if (platform !== 'linux') return '';
+    try { return readFileSync(`/proc/${pid}/stat`, 'utf8').replace(/^[\s\S]*\) /, '').split(' ')[19] ?? ''; } catch { return ''; }
+  };
+  const ownStartMark = startMarkOf(process.pid);
+  const pendingLockStuck = join(dir, 'pending-lock-stuck');
+  const ownerAge = (name) => { try { return Date.now() - statSync(join(pendingLock, name)).mtimeMs; } catch { return null; } };
+  const pendingLockOwnerGone = (name) => {
+    if (ownerAge(name) === null) return false;
+    const pid = /^(\d+)\.[0-9a-f]+$/.exec(name)?.[1];
+    if (!pid) return false;
+    if (!alive(Number(pid))) return true;
+    const mark = (readText(join(pendingLock, name)) ?? '').trim();
+    const currentMark = startMarkOf(Number(pid));
+    return mark !== '' && currentMark !== '' && currentMark !== mark;
+  };
+  const noteStuckOwners = (owners) => {
+    for (const name of owners) {
+      const age = ownerAge(name);
+      if (age !== null && age > pendingLockMaxAgeMs) { write(pendingLockStuck, `${name} ${Math.round(age)} ${new Date().toISOString()}\n`); return; }
+    }
+  };
+  const claimPendingLock = (building) => {
+    if (process.env.POLYROOM_WAKE_PENDING_LOCK_TEST_NO_REPLACE && readdirOrNull(pendingLock) !== null) throw Object.assign(new Error('pending.lock exists'), { code: 'EPERM' });
+    renameSync(building, pendingLock);
+  };
+  const readdirOrNull = (path) => { try { return readdirSync(path); } catch { return null; } };
+  const holdPendingLock = async () => {
+    const deadline = Date.now() + pendingLockWaitMs;
+    const building = join(dir, `.pending-lock.${process.pid}`);
+    const owner = `${process.pid}.${randomBytes(8).toString('hex')}`;
+    for (;;) {
+      try {
+        rmSync(building, { recursive: true, force: true });
+        mkdirSync(building, { mode: 0o700 });
+        writeFileSync(join(building, owner), `${ownStartMark}\n`, { mode: 0o600 });
+        claimPendingLock(building);
+        pendingLockOwner = owner;
+        remove(pendingLockStuck);
+        return true;
+      } catch {}
+      try { rmSync(building, { recursive: true, force: true }); } catch {}
+      if (Date.now() >= deadline) return false;
+      const owners = readdirOrNull(pendingLock);
+      if (owners !== null && owners.length === 0) { try { rmdirSync(pendingLock); } catch {} continue; }
+      const gone = (owners ?? []).filter(pendingLockOwnerGone);
+      if (gone.length > 0) {
+        await awaitTestGate('POLYROOM_WAKE_PENDING_LOCK_TEST_GATE', gone.join(' '));
+        for (const name of gone) { try { rmSync(join(pendingLock, name)); } catch {} }
+        try { rmdirSync(pendingLock); } catch {}
+        continue;
+      }
+      noteStuckOwners(owners ?? []);
+      await pause(0.02);
+    }
+  };
   const connectedAsBefore = () => appMode || (settings().POLYROOM_WAKE_TOKEN ?? '') === token;
   const stoppedFile = join(dir, 'stopped');
 
@@ -248,6 +314,12 @@ async function main() {
   });
 
   const pause = (seconds) => new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+  const awaitTestGate = async (variable, seen) => {
+    const gate = process.env[variable];
+    if (!gate) return;
+    try { writeFileSync(join(gate, String(process.pid)), `${seen}\n`); } catch { return; }
+    for (let tries = 0; tries < 400 && !readdirSync(gate).includes(`${process.pid}.go`); tries++) await pause(0.05);
+  };
 
   let claimStatus = null;
   const dropTrust = () => {
@@ -288,7 +360,7 @@ async function main() {
   const exists = (path) => { try { statSync(path); return true; } catch { return false; } };
   const ownerOnlyMark = join(dir, '.owner-only');
   const hookFiles = ['wake.env', 'cursor', 'pending', 'pending-session', 'stopped', 'wake.lock'];
-  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status)\.\d+$/.test(name) || /^permission-(?:open\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|claim\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.\d+(?:\.tmp)?)$/.test(name);
+  const hookEntry = (name) => [...hookFiles, '.owner-only', 'declined', 'trusted', 'preparation', 'consent', 'asked', 'connecting', 'shadow-notice', 'pending.lock', 'pending-lock-stuck'].includes(name) || /^wake\.env\.\d+\.tmp$/.test(name) || /^\.(?:auth|headers|body|status|pending-lock)\.\d+$/.test(name) || /^permission-(?:open\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|claim\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.\d+(?:\.tmp)?)$/.test(name);
   const foreignEntries = () => { try { return readdirSync(dir).filter((name) => !hookEntry(name)); } catch { return null; } };
   const onlyHookEntries = () => foreignEntries()?.length === 0;
   const allowRule = 0;
@@ -664,7 +736,7 @@ async function main() {
     await deliverText(codeRefusedText);
   };
 
-  const input = (action === 'wait' || action === 'listen') && !process.stdin.isTTY ? await readInput() : '';
+  const input = (action === 'wait' || action === 'listen' || action === 'interrupt') && !process.stdin.isTTY ? await readInput() : '';
   const field = (name) => {
     try {
       const value = JSON.parse(input)[name];
@@ -674,6 +746,16 @@ async function main() {
   const session = field('session_id');
   const turn = field('turn_id');
   const ownTurn = turn || field('prompt_id');
+  if (action === 'interrupt') {
+    if (session && await holdPendingLock()) {
+      if (sessionOfPending(marked(join(dir, 'pending'))) === session) {
+        await awaitTestGate('POLYROOM_WAKE_INTERRUPT_TEST_GATE', session);
+        removePending();
+      }
+      releasePendingLock();
+    }
+    await finish(0);
+  }
 
   const appCodeOffered = () => (serverName
     ? new RegExp(`${escapeRegExp(serverName)} wake code: \`?swc_[A-Za-z0-9_-]{43}\`?(?:\\\\n)?"`).test(input)
@@ -734,12 +816,7 @@ async function main() {
     const [heldSession = '', heldTurn = ''] = (readText(join(lock, 'owner')) ?? '').trim().split(' ');
     return { pid: isNumber(pid) ? Number(pid) : 0, session: heldSession, turn: heldTurn, beats: false, connection: '' };
   };
-  const awaitLockTest = async (seen) => {
-    const gate = process.env.POLYROOM_WAKE_LOCK_TEST_GATE;
-    if (!gate) return;
-    write(join(gate, String(process.pid)), `${seen}\n`);
-    for (let tries = 0; tries < 400 && !exists(join(gate, `${process.pid}.go`)); tries++) await pause(0.05);
-  };
+  const awaitLockTest = (seen) => awaitTestGate('POLYROOM_WAKE_LOCK_TEST_GATE', seen);
   const beatOf = (name) => { try { return statSync(join(lock, name || 'pid')).mtimeMs; } catch { return null; } };
   const recent = (beat) => beat !== null && Date.now() - beat <= staleMs && beat - Date.now() <= heartbeatMs;
   const fresh = (name) => recent(beatOf(name));
@@ -852,6 +929,7 @@ async function main() {
   tidyLock();
   cursor = savedCursor();
 
+  while (!(await holdPendingLock())) if (!holdsLock() || orphaned() || gaveWaySeconds() >= budget) await finish(0);
   const pending = marked(join(dir, 'pending'));
   const deliveredToThisSession = action === 'listen' && session !== '' && sessionOfPending(pending) === session;
   let redelivery = action === 'listen' && pending.state === 'mine' && !deliveredToThisSession;
@@ -860,6 +938,7 @@ async function main() {
     saveMarked(join(dir, 'cursor'), cursor);
   }
   removePending();
+  releasePendingLock();
 
   const format = product === 'codex' ? 'stop' : 'text';
   const now = () => Math.floor(Date.now() / 1000);
@@ -878,9 +957,14 @@ async function main() {
     }
     if (answer.status === 200 && isNumber(answer.cursor)) {
       if (orphaned() || !holdsLock()) await finish(0);
+      if (!(await holdPendingLock())) {
+        await pause(retryMin);
+        continue;
+      }
       if (/^\S+$/.test(session)) write(join(dir, 'pending-session'), `${ownMark()} ${answer.cursor} ${session}\n`);
       else remove(join(dir, 'pending-session'));
       saveMarked(join(dir, 'pending'), answer.cursor, turn);
+      releasePendingLock();
       await deliverBody(answer.body);
     }
     if (!holdsLock()) await finish(0);
